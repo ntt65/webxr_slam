@@ -12,6 +12,7 @@ import type {
   SlamTrackingState,
   Vec2Point,
 } from '../types.ts';
+import { connectedOutlines } from './ConnectedPlaneOutlines.ts';
 import { DepthSurfaceFusion, nativeAreas, type DepthGrid, type DepthPatch } from './DepthSurfaceFusion.ts';
 import type { StructuralPlaneInput } from './PlaneIntersectionEdgeExtractor.ts';
 import type { PlaneAlignmentObservation } from './DriftRelocalizer.ts';
@@ -175,6 +176,12 @@ function buildOutlineGeometry(hull: Vec2Point[]): THREE.BufferGeometry {
  * - Exposes monotonic `topologyVersion` so plane-intersection edge extraction runs strictly once per change.
  */
 export class ProgressiveSlamMapper extends THREE.Group {
+  private readonly combinedLines = new THREE.Group();
+  private readonly hiddenOutlines = new Set<THREE.LineLoop>();
+  private combinedIds = new Set<string>();
+  private combinedSnapshots: SlamPlaneSnapshot[] = [];
+  private combinedVersion = -1;
+  private nextOutlineUpdate = 0;
   readonly depthFusion = new DepthSurfaceFusion();
   private readonly depthObjects = new Map<string, { patch: DepthPatch; group: THREE.Group; mesh: THREE.Mesh }>();
   private nativeCacheVersion = -1;
@@ -293,6 +300,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
   }
 
   clearDepth() {
+    this.clearCombinedOutlines();
     this.depthFusion.reset();
     if (this.depthObjects.size) this.depthTopologyVersion++;
     if (this.currentHoverHit && this.depthObjects.has(this.currentHoverHit.planeId)) {
@@ -302,6 +310,49 @@ export class ProgressiveSlamMapper extends THREE.Group {
     for (const object of this.depthObjects.values()) this.removeDepthGroup(object.group);
     this.depthObjects.clear();
     this.lastDepthUpdate = -Infinity;
+  }
+
+  private clearCombinedOutlines() {
+    for (const line of this.hiddenOutlines) line.visible = true;
+    this.hiddenOutlines.clear();
+    for (const line of this.combinedLines.children) {
+      if (line instanceof THREE.LineLoop) line.geometry.dispose();
+    }
+    this.combinedLines.clear();
+    this.combinedIds.clear();
+    this.combinedSnapshots = [];
+    this.combinedVersion = -1;
+    this.nextOutlineUpdate = 0;
+  }
+
+  private updateCombinedOutlines() {
+    const version = this.getTopologyVersion();
+    if (version === this.combinedVersion || performance.now() < this.nextOutlineUpdate) return;
+    this.clearCombinedOutlines();
+    this.cacheNative();
+    this.nextOutlineUpdate = performance.now() + 250;
+    this.combinedVersion = version;
+    if (!this.combinedLines.parent) this.add(this.combinedLines);
+    const active = this.nativeSnapshots.filter(p => this.planes.get(p.id)?.tracked);
+    for (const group of connectedOutlines(active.concat(this.getDepthSnapshots()))) {
+      for (const p of group.members) {
+        this.combinedIds.add(p.id);
+        const native = this.planes.get(p.id);
+        if (native) this.hiddenOutlines.add(native.outlineLoop);
+        for (const child of this.depthObjects.get(p.id)?.group.children ?? []) {
+          if (child instanceof THREE.LineLoop) this.hiddenOutlines.add(child);
+        }
+      }
+      for (const p of group.outlines) {
+        this.combinedSnapshots.push(p);
+        for (const ring of [p.worldPolygon, ...(p.holes ?? [])]) {
+          const line = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(ring), this.getSharedOutlineMaterial(p.category));
+          line.renderOrder = 9;
+          this.combinedLines.add(line);
+        }
+      }
+    }
+    for (const line of this.hiddenOutlines) line.visible = false;
   }
 
   private removeDepthGroup(group: THREE.Group) {
@@ -460,7 +511,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
   /** Export map-space polygons for the 2D minimap and Home full-map overview */
   getPlaneSnapshots(): SlamPlaneSnapshot[] {
     this.cacheNative();
-    return this.nativeSnapshots.concat(this.getDepthSnapshots());
+    return this.nativeSnapshots.concat(this.getDepthSnapshots()).filter(p => !this.combinedIds.has(p.id)).concat(this.combinedSnapshots);
   }
 
   private getNativeSnapshots(): SlamPlaneSnapshot[] {
@@ -554,6 +605,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
     if (scanningActive) {
       if (!this.mapLocked) {
         this.syncWebXRFrame(xrFrame ?? null, simulatorPlanes ?? []);
+        this.updateCombinedOutlines();
       }
       this.updateWebXRHitTest(xrFrame ?? null);
     }
@@ -722,6 +774,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
         if (record?.tracked) {
           record.tracked = false;
           record.group.visible = false;
+          topologyChanged = true;
           this.callbacks.onPlaneTrackingChange?.(record.id, 'pose-lost');
         }
         continue;
@@ -772,7 +825,10 @@ export class ProgressiveSlamMapper extends THREE.Group {
         this.planes.set(id, rec);
         topologyChanged = true;
       } else {
-        if (!rec.tracked) this.callbacks.onPlaneTrackingChange?.(rec.id, 'reacquired');
+        if (!rec.tracked) {
+          topologyChanged = true;
+          this.callbacks.onPlaneTrackingChange?.(rec.id, 'reacquired');
+        }
         rec.tracked = true;
         rec.group.visible = true;
         rec.group.position.copy(_posePos);
