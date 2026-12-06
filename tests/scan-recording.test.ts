@@ -129,6 +129,26 @@ describe('persistent scan recordings', () => {
     expect(replay.snapshotAt(120).telemetry.planeCount).toBe(0);
   });
 
+  it('replays supplemental observations and clears their map on reset', async () => {
+    const recorder = new ScanRecorder('webxr', undefined, vi.fn());
+    const { frame } = observationFrame();
+    recorder.recordEvent('supplemental-samples', { source: 'depth', millimeters: [1200, 0, -2500] });
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    vi.advanceTimersByTime(10_000);
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    vi.advanceTimersByTime(120);
+    recorder.recordEvent('map-reset');
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    await recorder.finish();
+
+    const [record] = await listScanRecords();
+    const replay = new ScanRecordReplay(await (await exportScanRecord(record.id)).text());
+    expect(replay.snapshotAt(0).observations[0].toArray()).toEqual([1.2, 0, -2.5]);
+    expect(replay.measurementAt(10)?.supplementalPoints).toBe(1);
+    expect(replay.measurementAt(30)).toBeNull();
+    expect(replay.snapshotAt(10_120).observations).toHaveLength(0);
+  });
+
   it('retains committed entries when a later frame fails', async () => {
     const status = vi.fn();
     const recorder = new ScanRecorder('webxr', undefined, status);

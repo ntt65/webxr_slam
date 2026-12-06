@@ -16,6 +16,7 @@ export class ScanRecordPanel {
   private readonly timeline = document.createElement('input');
   private readonly clock = document.createElement('span');
   private readonly metrics = document.createElement('p');
+  private readonly measurement = document.createElement('p');
   private readonly markers = document.createElement('select');
   private readonly replayTitle = document.createElement('h3');
   private readonly play = this.button('재생', async () => this.togglePlayback());
@@ -80,7 +81,7 @@ export class ScanRecordPanel {
     const close = this.button('재생 닫기', async () => this.closeReplay());
     const compare = this.button('현재 코드로 평면 비교', () => this.compare());
     this.comparison.setAttribute('role', 'status');
-    this.replayPanel.append(this.replayTitle, this.canvas, transport, this.metrics, this.markers, compare, this.comparison, close);
+    this.replayPanel.append(this.replayTitle, this.canvas, transport, this.metrics, this.measurement, this.markers, compare, this.comparison, close);
     this.element.append(title, this.message, this.replayPanel, this.list);
   }
 
@@ -100,6 +101,10 @@ export class ScanRecordPanel {
       this.replay = replay;
       this.renderedFrame = -1;
       this.replayTitle.textContent = `${new Date(replay.startedAt).toLocaleString()} 스캔 재생`;
+      this.measurement.textContent = [10, 30, 60].flatMap(seconds => {
+        const sample = replay.measurementAt(seconds);
+        return sample ? [`${seconds}초 · ${sample.areaM2.toFixed(2)}㎡ · 보완점 ${sample.supplementalPoints}개${sample.sampledFps === null ? '' : ` · 약 ${Math.round(sample.sampledFps)} FPS`}`] : [];
+      }).join(' / ');
       this.timeline.max = String(replay.durationMs);
       this.markers.replaceChildren(new Option('문제 표시로 이동', ''));
       replay.problemTimes.forEach((ms, index) => {
@@ -125,10 +130,10 @@ export class ScanRecordPanel {
     const frameIndex = replay.frameIndexAt(this.elapsedMs);
     if (frameIndex === this.renderedFrame) return;
     this.renderedFrame = frameIndex;
-    const { telemetry, planes, trail, meshEdges, rawPlaneCount, rawAreaM2, unposedPlaneCount, meshCount, sampledMeshes } = replay.snapshotAt(this.elapsedMs);
+    const { telemetry, planes, trail, meshEdges, rawPlaneCount, rawAreaM2, unposedPlaneCount, meshCount, sampledMeshes, observations } = replay.snapshotAt(this.elapsedMs);
     if (this.context) {
       renderSlamMap2D(this.context, this.canvas.width, this.canvas.height, telemetry, planes, trail, [],
-        { mode: 'north-up', autoFit: true, showFovCone: false }, meshEdges);
+        { mode: 'north-up', autoFit: true, showFovCone: false }, meshEdges, observations);
     }
     this.metrics.textContent = `관측 평면 ${rawPlaneCount}개 (${rawAreaM2.toFixed(2)}㎡) · 앱 반영 ${telemetry.planeCount}개 (${telemetry.totalAreaM2.toFixed(2)}㎡) · 포즈 없음 ${unposedPlaneCount}개 · 메시 ${meshCount}개${sampledMeshes ? ' (일부 표시)' : ''}`;
     this.showComparison();

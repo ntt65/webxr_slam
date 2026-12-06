@@ -7,6 +7,7 @@ export interface SettingsOverlayCallbacks {
   onGridOpacityChange: (opacity: number) => void;
   onToggleEdgeDetection: () => void;
   onToggleMapLock: () => void;
+  onSupplementalScanChange: (enabled: boolean) => void;
   onResetMap: () => void;
 }
 
@@ -32,6 +33,7 @@ export class SettingsOverlay {
   private readonly lockOffBtn: HTMLButtonElement;
 
   private openedFrom: 'home' | 'scanning' = 'home';
+  private readonly supplementalScan = document.createElement('input');
 
   constructor(
     initialOpacity: number,
@@ -168,6 +170,14 @@ export class SettingsOverlay {
     lockSeg.append(this.lockOffBtn, this.lockOnBtn);
     lockRow.append(lockLabel, lockSeg);
 
+    const samplingRow = document.createElement('label');
+    samplingRow.className = 'slam-setting-row slam-setting-label-row';
+    this.supplementalScan.type = 'checkbox';
+    this.supplementalScan.addEventListener('change', () => {
+      callbacks.onSupplementalScanChange(this.supplementalScan.checked);
+    });
+    samplingRow.append('깊이·히트 테스트 보완 관측', this.supplementalScan);
+
     // 5. Chrome ARCore tip
     const tipBox = document.createElement('div');
     tipBox.className = 'slam-settings-tip';
@@ -192,7 +202,7 @@ export class SettingsOverlay {
 
     footer.append(resetBtn, this.returnHomeBtn);
 
-    body.append(mmRow, opRow, edgeRow, lockRow, tipBox);
+    body.append(mmRow, opRow, edgeRow, lockRow, samplingRow, tipBox);
     panel.append(header, body, footer);
     this.root.appendChild(panel);
 
@@ -251,6 +261,7 @@ export class SettingsOverlay {
   }
 
   sync(t: SlamTelemetry) {
+    this.supplementalScan.checked = t.supplementalScanEnabled ?? true;
     this.minimapHeadingBtn.classList.toggle('is-active', t.minimapMode === 'heading-up');
     this.minimapNorthBtn.classList.toggle('is-active', t.minimapMode === 'north-up');
 

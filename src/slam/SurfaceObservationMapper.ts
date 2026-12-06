@@ -105,7 +105,7 @@ export class SurfaceObservationMapper extends THREE.Points<THREE.BufferGeometry,
     this.triangles.add(key);
   }
 
-  sample(frame: XRFrame, space: XRReferenceSpace, mapTransform: THREE.Matrix4) {
+  sample(frame: XRFrame, space: XRReferenceSpace, mapTransform: THREE.Matrix4, capture = false) {
     const now = performance.now();
     if (!this.session || frame.session !== this.session || now - this.lastSample < 125 ||
         (this.count >= MAX_POINTS && this.triangleCount >= MAX_TRIANGLES)) return;
@@ -170,6 +170,14 @@ export class SurfaceObservationMapper extends THREE.Points<THREE.BufferGeometry,
       this.triangleAttribute.addUpdateRange(trianglesBefore * 9, (this.triangleCount - trianglesBefore) * 9);
       this.triangleAttribute.needsUpdate = true;
       this.surfaceMesh.geometry.setDrawRange(0, this.triangleCount * 3);
+    }
+    if (capture) {
+      return {
+        source: hasDepth ? 'depth' : 'hit-test',
+        millimeters: Array.from(this.positions.subarray(before * 3, this.count * 3), value => Math.round(value * 1000)),
+        trianglesAdded: this.triangleCount - trianglesBefore,
+        processingMs: performance.now() - now,
+      };
     }
   }
 

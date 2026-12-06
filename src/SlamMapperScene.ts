@@ -45,6 +45,7 @@ export class SlamMapperScene extends xb.Script {
   private mapRoot = new THREE.Group();
   private readonly surfaceObservations = new SurfaceObservationMapper();
   private readonly checkpoint = new ScanSessionCheckpoint();
+  private supplementalScanEnabled = true;
   private slamMapper?: ProgressiveSlamMapper;
   private edgeExtractor?: PlaneIntersectionEdgeExtractor;
   private pathTrail?: PathTrailVisualizer;
@@ -226,6 +227,14 @@ export class SlamMapperScene extends xb.Script {
         onToggleEdgeDetection: () => this.handleToggleEdgeDetection(),
         onToggleMapLock: () => this.handleToggleMapLock(),
         onResetMap: () => this.handleResetMap(this.screenState !== 'scanning'),
+        onSupplementalScanChange: (enabled) => {
+          this.supplementalScanEnabled = enabled;
+          this.surfaceObservations.visible = enabled;
+          const session = xb.core.renderer.xr?.getSession?.();
+          if (!enabled) this.surfaceObservations.detach();
+          else if (session && this.mode === 'webxr') void this.surfaceObservations.attachSession(session);
+          this.scanRecorder?.recordEvent('supplemental-mode', { enabled });
+        },
       },
     );
 
@@ -299,7 +308,7 @@ export class SlamMapperScene extends xb.Script {
         dataFormatPreference: ['luminance-alpha', 'float32'],
       };
       if (!deduped.includes('dom-overlay')) deduped.push('dom-overlay');
-      sessionOptions.optionalFeatures = deduped;
+      sessionOptions.optionalFeatures = this.supplementalScanEnabled ? deduped : deduped.filter(feature => feature !== 'depth-sensing');
       sessionOptions.domOverlay = { root: overlayRoot };
     }
   }
@@ -347,7 +356,7 @@ export class SlamMapperScene extends xb.Script {
 
     if (session) {
       this.checkpoint.start(session);
-      void this.surfaceObservations.attachSession(session);
+      if (this.supplementalScanEnabled) void this.surfaceObservations.attachSession(session);
       void this.slamMapper?.attachXRSession(session);
       this.driftRelocalizer?.attachReferenceSpace(xb.core.renderer.xr?.getReferenceSpace?.());
     }
@@ -705,6 +714,7 @@ export class SlamMapperScene extends xb.Script {
         this.spatialCard?.setRecordingStatus(message);
         if (message.includes('중단') || message.includes('한도')) this.hudOverlay?.showToast(message);
       });
+      this.scanRecorder.recordEvent('supplemental-mode', { enabled: this.supplementalScanEnabled });
     } catch (error) {
       this.hudOverlay?.setRecordingStatus(`기록 시작 실패 · ${String(error)}`);
     }
@@ -807,8 +817,9 @@ export class SlamMapperScene extends xb.Script {
 
     // 5. Animate Anchor Pins & Distance Labels
     this.anchorManager?.updateAnchors(dt, camera);
-    if (frame && referenceSpace && !this.checkpoint.waiting && !this.slamMapper?.isMapLocked() && !this.lastMotion.fastTurningGated) {
-      this.surfaceObservations.sample(frame, referenceSpace, this.mapRoot.matrixWorld);
+    if (frame && referenceSpace && this.supplementalScanEnabled && !this.checkpoint.waiting && !this.slamMapper?.isMapLocked() && !this.lastMotion.fastTurningGated) {
+      const observation = this.surfaceObservations.sample(frame, referenceSpace, this.mapRoot.matrixWorld, Boolean(this.scanRecorder));
+      if (observation) this.scanRecorder?.recordEvent('supplemental-samples', observation);
     }
     if (frame && referenceSpace && this.slamMapper) {
       this.checkpoint.save(frame, referenceSpace, this.mapRoot.matrixWorld, () => this.slamMapper?.checkpointPlanes() ?? []);
@@ -893,6 +904,7 @@ export class SlamMapperScene extends xb.Script {
       lastDriftErrorM: reloc.lastErrorMeters,
       lastDriftErrorDeg: reloc.lastErrorDeg,
       webxrSupported: this.webxrSupported,
+      supplementalScanEnabled: this.supplementalScanEnabled,
       scanDiagnostics: {
         featureStatus,
         ...(this.slamMapper?.getObservationCounts() ?? { meshCount: 0, retainedPlanes: 0 }),
@@ -912,7 +924,7 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail.getTrailPoints(),
       this.anchorManager.getAnchorSnapshots(camera),
       this.edgeExtractor?.getEdgeSegments2D(),
-      [...this.slamMapper.getMeshMapPoints(), ...this.surfaceObservations.mapPoints()],
+      [...this.slamMapper.getMeshMapPoints(), ...(this.supplementalScanEnabled ? this.surfaceObservations.mapPoints() : [])],
     );
   }
 
@@ -925,7 +937,7 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail.getTrailPoints(),
       this.anchorManager.getAnchorSnapshots(camera),
       this.edgeExtractor?.getEdgeSegments2D(),
-      [...this.slamMapper.getMeshMapPoints(), ...this.surfaceObservations.mapPoints()],
+      [...this.slamMapper.getMeshMapPoints(), ...(this.supplementalScanEnabled ? this.surfaceObservations.mapPoints() : [])],
     );
   }
 

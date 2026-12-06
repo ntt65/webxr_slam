@@ -35,6 +35,9 @@ interface ReplayFrame {
   mapLocked: boolean;
   planeApiAvailable: boolean;
   checkpointPlanes?: StoredSlamPlane[];
+  frameIntervalMs: number | null;
+  observationStart: number;
+  observationEnd: number;
 }
 
 export interface ReplaySnapshot {
@@ -48,6 +51,7 @@ export interface ReplaySnapshot {
   unposedPlaneCount: number;
   meshCount: number;
   sampledMeshes: boolean;
+  observations: THREE.Vector3[];
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -114,6 +118,7 @@ export class ScanRecordReplay {
   readonly id: string;
   readonly mode: SlamTelemetry['mode'];
   readonly startedAt: string;
+  private readonly supplementalPoints: number[] = [];
 
   constructor(text: string) {
     if (text.length > MAX_REPLAY_FILE_BYTES || new TextEncoder().encode(text).byteLength > MAX_REPLAY_FILE_BYTES) {
@@ -146,6 +151,7 @@ export class ScanRecordReplay {
     let epoch = 0;
     let entryCount = 0;
     let checkpointPlanes: StoredSlamPlane[] | undefined;
+    let observationStart = 0;
 
     for (const [sequence, rawChunk] of array(file.chunks).entries()) {
       const chunk = object(rawChunk);
@@ -162,7 +168,17 @@ export class ScanRecordReplay {
             const planes = object(entry.detail).planes;
             if (validCheckpointPlanes(planes)) checkpointPlanes = planes;
           }
-          if (name === 'map-reset') checkpointPlanes = undefined;
+          if (name === 'map-reset') {
+            checkpointPlanes = undefined;
+            observationStart = this.supplementalPoints.length;
+          }
+          if (name === 'supplemental-samples') {
+            const values = numbers(object(entry.detail).millimeters);
+            if (values.length % 3 || values.length > 6000 || this.supplementalPoints.length + values.length > 1_000_000) {
+              throw new Error('보완 관측 데이터의 형식 또는 크기가 올바르지 않습니다.');
+            }
+            this.supplementalPoints.push(...values);
+          }
           continue;
         }
         if (entry.type !== 'frame') throw new Error('지원하지 않는 기록 항목입니다.');
@@ -226,6 +242,9 @@ export class ScanRecordReplay {
           mapLocked: mapped.mapLocked === true,
           planeApiAvailable: raw.planeApiAvailable === true,
           checkpointPlanes,
+          frameIntervalMs: entry.frameIntervalMs == null ? null : number(entry.frameIntervalMs, 0),
+          observationStart,
+          observationEnd: this.supplementalPoints.length,
         });
         checkpointPlanes = undefined;
       }
@@ -247,9 +266,27 @@ export class ScanRecordReplay {
     return low;
   }
 
+  measurementAt(seconds: number) {
+    const limit = seconds * 1000;
+    if (this.durationMs < limit || this.frames[0].elapsedMs > limit) return null;
+    const frame = this.frames[this.frameIndexAt(limit)];
+    const intervals = this.frames.filter(item => item.elapsedMs <= limit && (item.frameIntervalMs ?? 0) > 0);
+    const elapsed = intervals.reduce((sum, item) => sum + (item.frameIntervalMs ?? 0), 0);
+    return {
+      areaM2: frame.mappedAreaM2,
+      supplementalPoints: (frame.observationEnd - frame.observationStart) / 3,
+      sampledFps: elapsed > 0 ? intervals.length * 1000 / elapsed : null,
+    };
+  }
+
   snapshotAt(elapsedMs: number): ReplaySnapshot {
     const frameIndex = this.frameIndexAt(elapsedMs);
     const frame = this.frames[frameIndex];
+    const observations: THREE.Vector3[] = [];
+    const observationStride = Math.max(1, Math.ceil((frame.observationEnd - frame.observationStart) / 3000));
+    for (let index = frame.observationStart; index < frame.observationEnd; index += observationStride * 3) {
+      observations.push(new THREE.Vector3().fromArray(this.supplementalPoints, index).multiplyScalar(0.001));
+    }
     const inverseMap = new THREE.Matrix4().fromArray(frame.mapTransform).invert();
     const planes: SlamPlaneSnapshot[] = [];
     let rawAreaM2 = 0;
@@ -319,7 +356,7 @@ export class ScanRecordReplay {
     };
     return {
       frameIndex, telemetry, planes, trail, meshEdges, rawPlaneCount: frame.planes.length,
-      rawAreaM2, unposedPlaneCount, meshCount: frame.meshes.length, sampledMeshes: triangleStride > 1,
+      rawAreaM2, unposedPlaneCount, meshCount: frame.meshes.length, sampledMeshes: triangleStride > 1, observations,
     };
   }
 }
