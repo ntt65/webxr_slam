@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { expect, it, vi } from 'vitest';
 import { DepthSurfaceFusion, fusionSettings, nativeAreas, type DepthGrid } from '../src/slam/DepthSurfaceFusion.ts';
 import { ProgressiveSlamMapper } from '../src/slam/ProgressiveSlamMapper.ts';
+import { PlaneIntersectionEdgeExtractor } from '../src/slam/PlaneIntersectionEdgeExtractor.ts';
 import { compareScanRecord } from '../src/slam/ScanRecordComparison.ts';
 import { ScanRecordReplay } from '../src/slam/ScanRecordReplay.ts';
 import type { SlamPlaneSnapshot } from '../src/types.ts';
@@ -79,6 +80,51 @@ it('classifies unlabelled native surfaces from their pose and pauses depth inges
     mapper.updateDepth([wallGrid(0)], 0);
     expect(mapper.depthFusion.count).toBe(0);
   } finally { mapper.dispose(); }
+});
+
+it('selects a fused wall and clips its floor intersection around an opening', () => {
+  const mapper = new ProgressiveSlamMapper();
+  const edges = new PlaneIntersectionEdgeExtractor();
+  const floor = {
+    planeSpace: {} as XRSpace, orientation: 'horizontal', semanticLabel: 'floor', lastChangedTime: 1,
+    polygon: [[-2, -4], [2, -4], [2, 0], [-2, 0]].map(([x, z]) => ({ x, y: 0, z })),
+  };
+  const rayDirection = new THREE.Vector3(0, 0, -1);
+  try {
+    mapper.ingestObservations({
+      detectedPlanes: new Set([floor]),
+      getPose: () => ({ transform: { matrix: identity } }),
+    }, {} as XRReferenceSpace);
+    for (const [index, x] of [0, 0.16, 0.32].entries()) {
+      mapper.updateDepth([wallGrid(x, true)], index * 300);
+    }
+    const hit = mapper.raycastMappedFromRay(new THREE.Vector3(0.8, 0, 0), rayDirection);
+    expect(hit?.planeId).toMatch(/^depth-/);
+    expect(hit?.category).toBe('wall');
+    expect(Math.abs(hit!.normal.z)).toBeCloseTo(1);
+    expect(mapper.raycastMappedFromRay(new THREE.Vector3(0, 0, 0), rayDirection)).toBeNull();
+
+    const view = new THREE.PerspectiveCamera(45, 1, 0.1, 20);
+    view.position.x = 0.8;
+    view.updateMatrixWorld();
+    expect(mapper.raycastMappedFromNDC(0, 0, view)?.planeId).toBe(hit?.planeId);
+    const version = mapper.getTopologyVersion();
+    edges.syncFromPlanes(mapper.getStructuralPlaneInputs(), version);
+    const segments = edges.getEdgeSegments2D();
+    expect(segments.some(edge => edge.x1 < 0 && edge.x2 < 0)).toBe(true);
+    expect(segments.some(edge => edge.x1 > 0 && edge.x2 > 0)).toBe(true);
+    expect(segments.every(edge => edge.x1 * edge.x2 > 0)).toBe(true);
+
+    mapper.clearDepth();
+    expect(mapper.getTopologyVersion()).toBeGreaterThan(version);
+    edges.syncFromPlanes(mapper.getStructuralPlaneInputs(), mapper.getTopologyVersion());
+    expect(edges.getEdgeSegments2D()).toHaveLength(0);
+    expect(mapper.raycastMappedFromRay(new THREE.Vector3(0.8, 0, 0), rayDirection)).toBeNull();
+    expect(mapper.raycastMappedFromRay(new THREE.Vector3(0, 1, -2), new THREE.Vector3(0, -1, 0))?.category).toBe('floor');
+  } finally {
+    edges.dispose();
+    mapper.dispose();
+  }
 });
 
 it('replays precisely the depth grids consumed live and marks the summary-only tail', async () => {

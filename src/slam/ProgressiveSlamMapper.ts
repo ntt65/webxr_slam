@@ -14,6 +14,7 @@ import type {
 } from '../types.ts';
 import { DepthSurfaceFusion, nativeAreas, type DepthGrid, type DepthPatch } from './DepthSurfaceFusion.ts';
 import type { StructuralPlaneInput } from './PlaneIntersectionEdgeExtractor.ts';
+import type { PlaneAlignmentObservation } from './DriftRelocalizer.ts';
 
 export interface WebXRPlaneLike {
   planeSpace: XRSpace;
@@ -57,6 +58,9 @@ interface PlaneRecord {
   lockedNotified: boolean;
   materialized: boolean;
   tracked: boolean;
+  repeatObservation?: { camera: THREE.Vector3; center: THREE.Vector3; normal: THREE.Vector3; area: number };
+  repeatConfirmed?: boolean;
+  lockedPose?: THREE.Matrix4;
   lastEdgeMatrix: THREE.Matrix4;
   areaM2: number;
   /** Cached ARCore/WebXR lastChangedTime so geometry only rebuilds when ARCore actually changes it */
@@ -79,6 +83,7 @@ export interface StoredSlamPlane {
 export interface ProgressiveSlamCallbacks {
   onFirstStableHit?: (mapPoint: THREE.Vector3) => void;
   onPlaneLocked?: (id: string, center: THREE.Vector3, normal: THREE.Vector3) => void;
+  onPlaneTrackingChange?: (id: string, reason: 'pose-lost' | 'removed' | 'reacquired' | 'merged', replacementId?: string) => void;
 }
 
 // Pre-allocated scratch math helpers (zero GC in render loop)
@@ -96,6 +101,7 @@ const _posePos = new THREE.Vector3();
 const _poseQuat = new THREE.Quaternion();
 const _poseScale = new THREE.Vector3();
 const _rotFixPlaneXY = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0));
+const SAME_PLANE_NORMAL = Math.cos(THREE.MathUtils.degToRad(15));
 
 /** Shoelace polygon area in square meters */
 function computePolygonArea(poly: Vec2Point[]): number {
@@ -170,7 +176,7 @@ function buildOutlineGeometry(hull: Vec2Point[]): THREE.BufferGeometry {
  */
 export class ProgressiveSlamMapper extends THREE.Group {
   readonly depthFusion = new DepthSurfaceFusion();
-  private readonly depthObjects = new Map<string, { patch: DepthPatch; group: THREE.Group }>();
+  private readonly depthObjects = new Map<string, { patch: DepthPatch; group: THREE.Group; mesh: THREE.Mesh }>();
   private nativeCacheVersion = -1;
   private nativeSnapshots: SlamPlaneSnapshot[] = [];
   private nativeArea = { total: 0, floor: 0, wall: 0 };
@@ -178,6 +184,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
 
   private readonly planes = new Map<string, PlaneRecord>();
   private readonly xrPlaneMap = new Map<WebXRPlaneLike, PlaneRecord>();
+  private readonly archivedPlanes = new Map<PlaneRecord, WebXRPlaneLike | undefined>();
   private readonly xrMeshMap = new Map<WebXRMeshLike, XrMeshEntry>();
 
   private readonly sharedGridMaterials = new Map<PlaneCategory, THREE.ShaderMaterial>();
@@ -187,6 +194,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
   private callbacks: ProgressiveSlamCallbacks = {};
   private xrPlaneSeq = 0;
   private topologyVersion = 0;
+  private depthTopologyVersion = 0;
 
   private readonly reticleGroup: THREE.Group;
   private readonly reticleRingMat: THREE.MeshBasicMaterial;
@@ -199,6 +207,8 @@ export class ProgressiveSlamMapper extends THREE.Group {
   private trackingState: SlamTrackingState = 'Searching';
 
   private xrHitTestSource: XRHitTestSource | null = null;
+  private hitTestSession?: XRSession;
+  private hitTestGeneration = 0;
   private lastXrHitPose: { point: THREE.Vector3; normal: THREE.Vector3 } | null = null;
 
   constructor(callbacks?: ProgressiveSlamCallbacks) {
@@ -260,7 +270,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
   }
 
   getTopologyVersion(): number {
-    return this.topologyVersion;
+    return this.topologyVersion + this.depthTopologyVersion;
   }
 
   getObservationCounts() {
@@ -284,6 +294,11 @@ export class ProgressiveSlamMapper extends THREE.Group {
 
   clearDepth() {
     this.depthFusion.reset();
+    if (this.depthObjects.size) this.depthTopologyVersion++;
+    if (this.currentHoverHit && this.depthObjects.has(this.currentHoverHit.planeId)) {
+      this.currentHoverHit = null;
+      this.reticleGroup.visible = false;
+    }
     for (const object of this.depthObjects.values()) this.removeDepthGroup(object.group);
     this.depthObjects.clear();
     this.lastDepthUpdate = -Infinity;
@@ -316,6 +331,9 @@ export class ProgressiveSlamMapper extends THREE.Group {
       group.matrixAutoUpdate = false;
       group.matrix.copy(patch.matrix);
       const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), this.getSharedGridMaterial(patch.category));
+      mesh.userData.slamPlaneId = patch.id;
+      mesh.userData.surfaceLabel = patch.label;
+      mesh.userData.category = patch.category;
       mesh.renderOrder = 8;
       group.add(mesh);
       for (const ring of rings) {
@@ -324,11 +342,13 @@ export class ProgressiveSlamMapper extends THREE.Group {
         group.add(line);
       }
       this.add(group);
-      this.depthObjects.set(patch.id, { patch, group });
+      this.depthObjects.set(patch.id, { patch, group, mesh });
+      this.depthTopologyVersion++;
     }
     for (const id of remaining) {
       this.removeDepthGroup(this.depthObjects.get(id)!.group);
       this.depthObjects.delete(id);
+      this.depthTopologyVersion++;
     }
     return native;
   }
@@ -422,6 +442,18 @@ export class ProgressiveSlamMapper extends THREE.Group {
         polygon3D: poly3D,
       });
     }
+    for (const { patch } of this.depthObjects.values()) {
+      out.push({
+        id: patch.id,
+        category: patch.category,
+        orientation: patch.orientation,
+        center: patch.worldPolygon[0],
+        normal: _upVec.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(patch.matrix)),
+        polygon3D: patch.worldPolygon,
+        holes: patch.holes,
+        depth: true,
+      });
+    }
     return out;
   }
 
@@ -477,23 +509,30 @@ export class ProgressiveSlamMapper extends THREE.Group {
       record.materialized = true;
       record.group.visible = false;
       this.planes.set(id, record);
+      this.archivedPlanes.set(record, undefined);
     }
     this.topologyVersion++;
   }
 
   async attachXRSession(session: XRSession) {
     this.detachXRSession();
+    this.hitTestSession = session;
+    const generation = this.hitTestGeneration;
+    if (!session.requestHitTestSource) return;
     try {
       const viewerSpace = await session.requestReferenceSpace('viewer');
-      if (session.requestHitTestSource) {
-        this.xrHitTestSource = (await session.requestHitTestSource({ space: viewerSpace })) ?? null;
-      }
+      if (generation !== this.hitTestGeneration) return;
+      const source = await session.requestHitTestSource({ space: viewerSpace });
+      if (generation === this.hitTestGeneration) this.xrHitTestSource = source ?? null;
+      else source?.cancel();
     } catch {
-      this.xrHitTestSource = null;
+      // Hit testing is optional and may be declined or invalidated during teardown.
     }
   }
 
   detachXRSession() {
+    this.hitTestGeneration++;
+    this.hitTestSession = undefined;
     if (this.xrHitTestSource) {
       try {
         this.xrHitTestSource.cancel();
@@ -625,7 +664,11 @@ export class ProgressiveSlamMapper extends THREE.Group {
   private syncWebXRFrame(xrFrame: XRFrame | null, simulatorPlanes: xb.DetectedPlane[]) {
     const frameLike = xrFrame as WebXRFrameLike | null;
     const refSpace = xb.core.renderer.xr?.getReferenceSpace?.() ?? null;
-    if (frameLike && refSpace) this.ingestObservations(frameLike, refSpace);
+    if (frameLike && xrFrame && refSpace) {
+      const viewer = xrFrame.getViewerPose(refSpace);
+      const position = viewer && !viewer.emulatedPosition ? viewer.transform.position : undefined;
+      this.ingestObservations(frameLike, refSpace, position ? new THREE.Vector3(position.x, position.y, position.z) : undefined);
+    }
 
     if (xb.core.simulatorRunning && simulatorPlanes.length > 0) {
       this.updateWorldMatrix(true, false);
@@ -634,11 +677,13 @@ export class ProgressiveSlamMapper extends THREE.Group {
     }
   }
 
-  ingestObservations(frameLike: WebXRFrameLike, refSpace: XRReferenceSpace) {
+  ingestObservations(frameLike: WebXRFrameLike, refSpace: XRReferenceSpace, viewerPosition?: THREE.Vector3) {
     if (this.mapLocked) return;
     this.updateWorldMatrix(true, false);
     _invMapperWorld.copy(this.matrixWorld).invert();
-    if (frameLike.detectedPlanes) this.syncNativeXRPlanes(frameLike, frameLike.detectedPlanes, refSpace);
+    if (frameLike.detectedPlanes) {
+      this.syncNativeXRPlanes(frameLike, frameLike.detectedPlanes, refSpace, viewerPosition?.clone().applyMatrix4(_invMapperWorld));
+    }
     if (frameLike.detectedMeshes) {
       this.syncNativeXRMeshes(frameLike, frameLike.detectedMeshes, refSpace);
     }
@@ -648,6 +693,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
     frame: WebXRFrameLike,
     detectedPlanes: Set<WebXRPlaneLike>,
     refSpace: XRReferenceSpace,
+    viewerPosition?: THREE.Vector3,
   ) {
     let topologyChanged = false;
 
@@ -657,9 +703,9 @@ export class ProgressiveSlamMapper extends THREE.Group {
       this.xrPlaneMap.delete(xrPlane);
       rec.tracked = false;
       rec.group.visible = false;
-      if (rec.locked) continue;
-      this.disposePlaneRecord(rec);
-      this.planes.delete(rec.id);
+      this.callbacks.onPlaneTrackingChange?.(rec.id, 'removed');
+      if (rec.materialized && (rec.locked || rec.repeatConfirmed)) this.archivedPlanes.set(rec, xrPlane);
+      else this.removePlaneRecord(rec);
       topologyChanged = true;
     }
 
@@ -673,9 +719,10 @@ export class ProgressiveSlamMapper extends THREE.Group {
       const pose = frame.getPose(xrPlane.planeSpace, refSpace);
       if (!pose) {
         const record = this.xrPlaneMap.get(xrPlane);
-        if (record) {
+        if (record?.tracked) {
           record.tracked = false;
           record.group.visible = false;
+          this.callbacks.onPlaneTrackingChange?.(record.id, 'pose-lost');
         }
         continue;
       }
@@ -695,6 +742,15 @@ export class ProgressiveSlamMapper extends THREE.Group {
 
       let rec = this.xrPlaneMap.get(xrPlane);
       const changedTime = xrPlane.lastChangedTime ?? 0;
+      if (!rec) {
+        for (const [previous, handle] of this.archivedPlanes) {
+          if (handle !== xrPlane) continue;
+          this.archivedPlanes.delete(previous);
+          this.xrPlaneMap.set(xrPlane, previous);
+          rec = previous;
+          break;
+        }
+      }
 
       if (!rec) {
         const id = `xr_plane_${++this.xrPlaneSeq}`;
@@ -716,6 +772,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
         this.planes.set(id, rec);
         topologyChanged = true;
       } else {
+        if (!rec.tracked) this.callbacks.onPlaneTrackingChange?.(rec.id, 'reacquired');
         rec.tracked = true;
         rec.group.visible = true;
         rec.group.position.copy(_posePos);
@@ -769,13 +826,16 @@ export class ProgressiveSlamMapper extends THREE.Group {
         if (area < 0.025) continue;
 
         // Replace fully covered archived observations instead of counting them twice.
-        for (const previous of this.planes.values()) {
-          if (previous.tracked || previous.orientation !== rec.orientation) continue;
+        const normal = _upVec.clone().applyQuaternion(rec.quaternion);
+        for (const previous of this.archivedPlanes.keys()) {
+          if (previous.orientation !== rec.orientation ||
+              Math.abs(normal.dot(_normal.copy(_upVec).applyQuaternion(previous.quaternion))) < SAME_PLANE_NORMAL) continue;
           const relative = new THREE.Matrix4().copy(rec.localMatrix).invert().multiply(previous.localMatrix);
           const projected = previous.displayHull2D.map(point => new THREE.Vector3(point.x, point.y, 0).applyMatrix4(relative));
           if (!projected.every(point => Math.abs(point.z) < 0.08 && containsPoint(poly2D, point.x, point.y))) continue;
-          this.disposePlaneRecord(previous);
-          this.planes.delete(previous.id);
+          rec.repeatConfirmed = true;
+          this.removePlaneRecord(previous);
+          this.callbacks.onPlaneTrackingChange?.(previous.id, 'merged', rec.id);
         }
 
         rec.displayHull2D = poly2D;
@@ -784,6 +844,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
         rec.xrLastChangedTime = changedTime;
         if (area >= 0.35 && !rec.locked) {
           rec.locked = true;
+          rec.lockedPose = rec.localMatrix.clone();
         }
 
         const oldGridGeo = rec.gridMesh.geometry;
@@ -800,18 +861,53 @@ export class ProgressiveSlamMapper extends THREE.Group {
         }
         topologyChanged = true;
       }
+      if (viewerPosition && rec.materialized && rec.orientation === 'vertical' && !rec.locked && !rec.repeatConfirmed) {
+        this.confirmRepeatedObservation(rec, viewerPosition);
+      }
     }
 
-    const archived = [...this.planes.values()].filter(record => !record.tracked);
-    for (const record of archived.slice(0, Math.max(0, archived.length - 128))) {
-      this.disposePlaneRecord(record);
-      this.planes.delete(record.id);
+    for (const record of this.archivedPlanes.keys()) {
+      if (this.archivedPlanes.size <= 128) break;
+      this.removePlaneRecord(record);
       topologyChanged = true;
     }
 
     if (topologyChanged) {
       this.topologyVersion++;
     }
+  }
+
+  private confirmRepeatedObservation(record: PlaneRecord, camera: THREE.Vector3) {
+    const first = record.repeatObservation;
+    const normal = _upVec.clone().applyQuaternion(record.quaternion);
+    if (!first || first.center.distanceToSquared(record.center) > 0.08 ** 2 ||
+        Math.abs(first.normal.dot(normal)) < SAME_PLANE_NORMAL ||
+        Math.min(first.area, record.areaM2) < 0.75 * Math.max(first.area, record.areaM2)) {
+      record.repeatObservation = { camera: camera.clone(), center: record.center.clone(), normal, area: record.areaM2 };
+    } else if (first.camera.distanceToSquared(camera) >= 0.10 ** 2) {
+      record.repeatConfirmed = true;
+      record.repeatObservation = undefined;
+    }
+  }
+
+  getPlaneAlignmentObservations(frame: XRFrame, space: XRReferenceSpace): PlaneAlignmentObservation[] {
+    const tracked = (frame as WebXRFrameLike).detectedPlanes;
+    const observations: PlaneAlignmentObservation[] = [];
+    if (!tracked) return observations;
+    for (const [plane, record] of this.xrPlaneMap) {
+      if (!record.lockedPose || !tracked.has(plane) || (record.category !== 'floor' && record.category !== 'wall')) continue;
+      const pose = frame.getPose(plane.planeSpace, space);
+      if (!pose || pose.emulatedPosition) continue;
+      const live = new THREE.Matrix4().fromArray(pose.transform.matrix);
+      observations.push({
+        category: record.category,
+        mapPoint: new THREE.Vector3().setFromMatrixPosition(record.lockedPose),
+        mapNormal: _upVec.clone().transformDirection(record.lockedPose),
+        xrPoint: new THREE.Vector3().setFromMatrixPosition(live),
+        xrNormal: new THREE.Vector3(0, 1, 0).transformDirection(live),
+      });
+    }
+    return observations;
   }
 
   private classifyWebXRPlane(
@@ -957,15 +1053,12 @@ export class ProgressiveSlamMapper extends THREE.Group {
   }
 
   private updateWebXRHitTest(frame: XRFrame | null) {
-    if (!frame || !this.xrHitTestSource) {
-      this.lastXrHitPose = null;
-      return;
-    }
+    this.lastXrHitPose = null;
+    if (!frame || frame.session !== this.hitTestSession || !this.xrHitTestSource) return;
     const refSpace = xb.core.renderer.xr?.getReferenceSpace?.();
     if (!refSpace) return;
-    const results = frame.getHitTestResults(this.xrHitTestSource);
-    if (results.length > 0) {
-      const pose = results[0].getPose(refSpace);
+    try {
+      const pose = frame.getHitTestResults(this.xrHitTestSource)[0]?.getPose(refSpace);
       if (pose) {
         const p = pose.transform.position;
         const o = pose.transform.orientation;
@@ -976,69 +1069,39 @@ export class ProgressiveSlamMapper extends THREE.Group {
           point: new THREE.Vector3(p.x, p.y, p.z),
           normal,
         };
-        return;
       }
+    } catch {
+      // An invalid or cancelled hit-test source must not interrupt mapping.
     }
-    this.lastXrHitPose = null;
   }
 
   raycastMappedFromNDC(ndcX: number, ndcY: number, camera: THREE.Camera): SlamHitResult | null {
-    const meshes = this.getMappedGridMeshes();
-    if (meshes.length === 0) return null;
-
     _ndc.set(ndcX, ndcY);
     _raycaster.setFromCamera(_ndc, camera);
-    _raycaster.near = 0.1;
-    _raycaster.far = 14;
-
-    const hits = _raycaster.intersectObjects(meshes, false);
-    if (hits.length === 0) return null;
-
-    const hit = hits[0];
-    const planeId = (hit.object.userData.slamPlaneId as string) ?? 'surface';
-    const rec = this.planes.get(planeId);
-    const normal = new THREE.Vector3(0, 0, 1);
-    if (rec) {
-      normal.transformDirection(rec.group.matrixWorld).normalize();
-    } else if (hit.face) {
-      normal.copy(hit.face.normal).transformDirection(hit.object.matrixWorld).normalize();
-    }
-
-    return {
-      point: hit.point.clone(),
-      normal,
-      distance: hit.distance,
-      planeId,
-      surfaceLabel: rec?.label ?? 'Mapped Surface',
-      category: rec?.category ?? 'floor',
-    };
+    return this.intersectMappedSurfaces();
   }
 
   raycastMappedFromRay(origin: THREE.Vector3, direction: THREE.Vector3): SlamHitResult | null {
-    const meshes = this.getMappedGridMeshes();
-    if (meshes.length === 0) return null;
-
     _raycaster.set(origin, direction);
+    return this.intersectMappedSurfaces();
+  }
+
+  private intersectMappedSurfaces(): SlamHitResult | null {
+    const meshes = this.getMappedGridMeshes();
+    if (!meshes.length) return null;
+    this.updateWorldMatrix(true, true);
     _raycaster.near = 0.1;
     _raycaster.far = 14;
-
-    const hits = _raycaster.intersectObjects(meshes, false);
-    if (hits.length === 0) return null;
-
-    const hit = hits[0];
-    const planeId = (hit.object.userData.slamPlaneId as string) ?? 'surface';
-    const rec = this.planes.get(planeId);
-    const normal = new THREE.Vector3(0, 0, 1);
-    if (rec) {
-      normal.transformDirection(rec.group.matrixWorld).normalize();
-    }
+    const hit = _raycaster.intersectObjects(meshes, false)[0];
+    if (!hit) return null;
+    const { slamPlaneId, surfaceLabel, category } = hit.object.userData;
     return {
       point: hit.point.clone(),
-      normal,
+      normal: _upVec.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld)),
       distance: hit.distance,
-      planeId,
-      surfaceLabel: rec?.label ?? 'Mapped Surface',
-      category: rec?.category ?? 'floor',
+      planeId: slamPlaneId,
+      surfaceLabel,
+      category,
     };
   }
 
@@ -1049,6 +1112,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
         list.push(rec.gridMesh);
       }
     }
+    for (const { mesh } of this.depthObjects.values()) list.push(mesh);
     return list;
   }
 
@@ -1084,7 +1148,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
     _invMapperWorld.copy(this.matrixWorld).invert();
     _worldPt.copy(hit.point).addScaledVector(hit.normal, 0.008).applyMatrix4(_invMapperWorld);
     this.reticleGroup.position.copy(_worldPt);
-    _quat.setFromUnitVectors(_upVec, hit.normal);
+    _quat.setFromUnitVectors(_upVec, _normal.copy(hit.normal).transformDirection(_invMapperWorld));
     this.reticleGroup.quaternion.copy(_quat);
     const scale = THREE.MathUtils.clamp(hit.distance * 0.35, 0.55, 1.35);
     this.reticleGroup.scale.setScalar(scale);
@@ -1097,6 +1161,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
     }
     this.planes.clear();
     this.xrPlaneMap.clear();
+    this.archivedPlanes.clear();
 
     for (const entry of this.xrMeshMap.values()) {
       entry.mesh.removeFromParent();
@@ -1116,6 +1181,12 @@ export class ProgressiveSlamMapper extends THREE.Group {
     rec.group.removeFromParent();
     rec.gridMesh.geometry.dispose();
     rec.outlineLoop.geometry.dispose();
+  }
+
+  private removePlaneRecord(record: PlaneRecord) {
+    this.archivedPlanes.delete(record);
+    this.planes.delete(record.id);
+    this.disposePlaneRecord(record);
   }
 
   dispose() {

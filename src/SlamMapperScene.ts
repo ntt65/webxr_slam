@@ -62,6 +62,7 @@ export class SlamMapperScene extends xb.Script {
   private mode: SlamRunMode = 'idle';
   private minimapMode: MinimapOrientationMode = INITIAL_MINIMAP_MODE;
   private webxrSupported = false;
+  private checkingWebXRSupport = true;
   private hudThrottleAccum = 0;
   private pendingCardPlacementFrames = 0;
   private endingSessionPromise: Promise<void> | null = null;
@@ -76,6 +77,8 @@ export class SlamMapperScene extends xb.Script {
       this.slamMapper?.setMapLocked(locked);
       this.edgeExtractor?.reset();
       this.pathTrail?.reset();
+      this.anchorManager?.clearAll();
+      this.driftRelocalizer?.reset();
       this.depthProcessingMs = 0;
     }
     this.scanRecorder?.recordEvent('reference-space-reset', {
@@ -134,15 +137,21 @@ export class SlamMapperScene extends xb.Script {
     // 2. 5-Layer Drift Relocalizer & Origin Anchor Controller
     this.driftRelocalizer = new DriftRelocalizer(this.mapRoot, (info) => {
       if (this.screenState !== 'scanning') return;
+      this.scanRecorder?.recordEvent('map-correction', info);
       const reasonText =
         info.reason === 'manual'
           ? '수동 위치·방향 재보정 완료'
           : info.reason === 'origin-anchor'
             ? '원점 앵커 기준 공간 드리프트 보정'
-            : '기존 탐색 구역 재인식 · 루프 클로저 보정';
+            : info.reason === 'reference-reset'
+              ? 'WebXR 기준 공간 변경 반영'
+              : '재관측한 바닥과 벽으로 지도 위치 보정';
       this.hudOverlay?.showToast(
         `${reasonText} (오차 ${info.lastErrorMeters.toFixed(2)}m · ${info.lastErrorDeg.toFixed(1)}°)`,
       );
+    }, (id) => {
+      this.scanRecorder?.recordEvent('map-revisit', { id });
+      this.hudOverlay?.showToast('이전에 스캔한 구역에 돌아왔습니다.');
     });
 
     // 3. Pure WebXR SLAM Plane & Mesh Mapper (1:1 XRPlane Map + lastChangedTime gating)
@@ -151,9 +160,12 @@ export class SlamMapperScene extends xb.Script {
         const dist = this.pathTrail?.getTotalDistance() ?? 0;
         void this.driftRelocalizer?.ensureOriginAnchor(mapPoint, xb.core.camera, dist);
       },
-      onPlaneLocked: (id, center, normal) => {
+      onPlaneLocked: (id, center) => {
         const dist = this.pathTrail?.getTotalDistance() ?? 0;
-        this.driftRelocalizer?.registerLandmark(id, center, normal, dist);
+        this.driftRelocalizer?.registerLandmark(id, center, dist);
+      },
+      onPlaneTrackingChange: (id, reason, replacementId) => {
+        this.scanRecorder?.recordEvent('plane-tracking', { id, reason, replacementId });
       },
     });
     this.slamMapper.setGridOpacity(INITIAL_GRID_OPACITY);
@@ -218,6 +230,7 @@ export class SlamMapperScene extends xb.Script {
         onOpenSettings: () => this.handleOpenSettings('home'),
         onBackToHome: () => this.handleBackToHomeFromFinished(),
         onLaunchAR: () => void this.handleLaunchAR(),
+        onLaunchSimulator: () => void this.handleLaunchSimulator(),
         onResetMap: () => this.handleResetMap(true),
         onFinishSession: () => this.handleFinishSession(),
       },
@@ -254,6 +267,8 @@ export class SlamMapperScene extends xb.Script {
 
     // Detect WebXR immersive-ar support
     await this.detectWebXRSupport();
+    this.checkingWebXRSupport = false;
+    this.homeOverlay?.showSimulator(!this.webxrSupported && !/Android|iPad|iPhone|Mobile/i.test(navigator.userAgent));
 
     if (xb.core.xrButton?.domElement) {
       xb.core.xrButton.domElement.style.display = 'none';
@@ -266,17 +281,19 @@ export class SlamMapperScene extends xb.Script {
     if (sessionManager) {
       sessionManager.addEventListener(xb.WebXRSessionEventType.READY, () => {
         this.webxrSupported = true;
+        this.homeOverlay?.showSimulator(false);
         this.ensureDomOverlayBound();
         this.refreshHomeOverview(xb.core.camera);
       });
-      sessionManager.addEventListener(xb.WebXRSessionEventType.SESSION_ERROR, () => {
+      sessionManager.addEventListener(xb.WebXRSessionEventType.SESSION_ERROR, ({ error }) => {
         this.isLaunchingSession = false;
         this.homeOverlay?.setBusy(false);
         this.screenState = 'home';
         this.syncOverlayVisibility();
-        this.homeOverlay?.showNotice(
-          'WebXR AR 카메라 세션을 시작하지 못했습니다. Chrome 카메라 권한을 허용하고 HTTPS 환경인지 확인해 주세요.',
-        );
+        const denied = error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError');
+        this.homeOverlay?.showNotice(denied
+          ? 'AR 카메라 접근이 거부됐습니다. Chrome 사이트 권한을 확인한 뒤 다시 눌러주세요.'
+          : 'AR 카메라 세션을 시작하지 못했습니다. Google Play Services for AR과 브라우저의 AR 지원을 확인해 주세요.');
         this.refreshHomeOverview(xb.core.camera);
       });
     }
@@ -572,7 +589,6 @@ export class SlamMapperScene extends xb.Script {
     this.driftRelocalizer?.registerLandmark(
       pin.id,
       pin.position,
-      hit.normal,
       this.pathTrail?.getTotalDistance() ?? 0,
     );
     const segText =
@@ -615,7 +631,9 @@ export class SlamMapperScene extends xb.Script {
   private handleRecalibratePose() {
     if (!this.driftRelocalizer) return;
     this.scanRecorder?.recordEvent('manual-recalibration');
-    this.driftRelocalizer.recalibrateNow(xb.core.camera);
+    if (!this.driftRelocalizer.recalibrateNow(xb.core.camera)) {
+      this.hudOverlay?.showToast('현재 원점 앵커에서 적용할 위치 차이를 확인하지 못했습니다.');
+    }
   }
 
   private handleClearAnchors() {
@@ -663,14 +681,12 @@ export class SlamMapperScene extends xb.Script {
   private handleLaunchAR() {
     if (this.isLaunchingSession || this.endingSessionPromise) return;
 
-    // If XR Simulator is already running in desktop preview, resume scan screen directly
-    if (xb.core.simulatorRunning) {
-      this.settingsOverlay?.close();
-      this.mode = 'simulator';
-      this.screenState = 'scanning';
-      this.spatialCard?.setVisible(true);
-      this.syncOverlayVisibility();
-      this.pushLiveTelemetry(xb.core.camera);
+    if (!window.isSecureContext) {
+      this.homeOverlay?.showNotice('AR 카메라에는 HTTPS 또는 휴대폰의 localhost 접속이 필요합니다.');
+      return;
+    }
+    if (this.checkingWebXRSupport) {
+      this.homeOverlay?.showNotice('AR 카메라 지원을 확인 중입니다. 잠시 후 다시 눌러주세요.');
       return;
     }
 
@@ -694,25 +710,36 @@ export class SlamMapperScene extends xb.Script {
       }
     }
 
-    if (this.webxrSupported && xb.core.xrButton?.xrButtonElement) {
-      xb.core.xrButton.xrButtonElement.click();
+    if (this.webxrSupported) {
+      this.homeOverlay?.showNotice('AR 카메라를 준비 중입니다. 잠시 후 다시 눌러주세요.');
       return;
     }
 
-    // Only on non-WebXR desktop browsers, allow XR Blocks Simulator preview
-    if (!this.webxrSupported && xb.core.xrButton?.startSimulator) {
-      this.isLaunchingSession = true;
-      this.homeOverlay?.setBusy(true, 'XR 시뮬레이터 준비 중...');
-      void Promise.resolve(xb.core.xrButton.startSimulator()).finally(() => {
-        this.isLaunchingSession = false;
-        this.homeOverlay?.setBusy(false);
-      });
+    this.homeOverlay?.showNotice('이 기기 또는 브라우저에서 WebXR AR을 사용할 수 없습니다. ARCore 지원 기기의 Chrome에서 열어주세요.');
+  }
+
+  private async handleLaunchSimulator() {
+    if (this.isLaunchingSession || this.endingSessionPromise) return;
+    if (xb.core.simulatorRunning) {
+      this.settingsOverlay?.close();
+      this.mode = 'simulator';
+      this.screenState = 'scanning';
+      this.spatialCard?.setVisible(true);
+      this.syncOverlayVisibility();
+      this.pushLiveTelemetry(xb.core.camera);
       return;
     }
-
-    this.homeOverlay?.showNotice(
-      '이 브라우저에서는 WebXR AR 카메라를 지원하지 않습니다. Android Chrome(HTTPS)에서 열어주세요.',
-    );
+    this.isLaunchingSession = true;
+    this.homeOverlay?.setBusy(true);
+    try {
+      await xb.core.startSimulator();
+    } catch (error) {
+      console.error('Failed to start the XR simulator:', error);
+      this.homeOverlay?.showNotice('데스크톱 시뮬레이터를 시작하지 못했습니다.');
+    } finally {
+      this.isLaunchingSession = false;
+      this.homeOverlay?.setBusy(false);
+    }
   }
 
   private startScanRecording(session?: XRSession) {
@@ -784,13 +811,17 @@ export class SlamMapperScene extends xb.Script {
         this.hudOverlay?.showToast('이전 지도의 위치를 찾지 못해 새 스캔을 시작합니다.');
       }
     }
-    if (this.driftRelocalizer) {
+    const viewer = frame && referenceSpace ? frame.getViewerPose(referenceSpace) : null;
+    const validViewer = this.mode === 'simulator' || Boolean(viewer && !viewer.emulatedPosition);
+    if (this.driftRelocalizer && validViewer) {
       this.lastMotion = this.driftRelocalizer.update(
         dt,
         camera,
         this.mode === 'webxr',
         this.pathTrail?.getTotalDistance() ?? 0,
-        null,
+        frame && referenceSpace && !this.slamMapper?.isMapLocked()
+          ? () => this.slamMapper?.getPlaneAlignmentObservations(frame, referenceSpace) ?? []
+          : undefined,
       );
     }
 
@@ -813,21 +844,10 @@ export class SlamMapperScene extends xb.Script {
         simPlanes,
       );
 
-      // 3. Exact Plane-to-Plane Corner/Crease Edge Extraction (ONLY when topologyVersion changes)
-      if (this.edgeExtractor) {
-        const topoVer = this.slamMapper.getTopologyVersion();
-        if (topoVer !== (this.edgeExtractor.userData.lastSyncedVer as number | undefined)) {
-          this.edgeExtractor.userData.lastSyncedVer = topoVer;
-          this.edgeExtractor.syncFromPlanes(
-            this.slamMapper.getStructuralPlaneInputs(),
-            topoVer,
-          );
-        }
-      }
     }
 
     // 4. Record 6DoF Trajectory Trail in MapRoot frame
-    if (!this.checkpoint.waiting) this.pathTrail?.sampleMapPosition(this.lastMotion.mapSpaceCameraPos);
+    if (validViewer && !this.checkpoint.waiting) this.pathTrail?.sampleMapPosition(this.lastMotion.mapSpaceCameraPos);
 
     // 5. Animate Anchor Pins & Distance Labels
     this.anchorManager?.updateAnchors(dt, camera);
@@ -837,6 +857,13 @@ export class SlamMapperScene extends xb.Script {
         const native = this.slamMapper?.updateDepth(observation.grids, observation.timeMs);
         this.depthProcessingMs = performance.now() - observation.timeMs;
         this.scanRecorder?.recordDepthSample(observation, native);
+      }
+    }
+    if (this.edgeExtractor && this.slamMapper) {
+      const version = this.slamMapper.getTopologyVersion();
+      if (version !== this.edgeExtractor.userData.lastSyncedVer) {
+        this.edgeExtractor.userData.lastSyncedVer = version;
+        this.edgeExtractor.syncFromPlanes(this.slamMapper.getStructuralPlaneInputs(), version);
       }
     }
     if (frame && referenceSpace && this.slamMapper) {

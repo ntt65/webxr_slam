@@ -30,6 +30,7 @@ interface ReplayFrame {
   mapTransform: number[];
   cameraPosition: number[];
   viewerPose: number[] | null;
+  emulatedPosition?: boolean;
   mappedPlaneCount: number;
   mappedAreaM2: number;
   pathDistanceM: number;
@@ -297,6 +298,7 @@ export class ScanRecordReplay {
           mapTransform: transform(mapped.mapTransform),
           cameraPosition: numbers(mapped.cameraPosition, 3),
           viewerPose: raw.viewerPose === null ? null : transform(raw.viewerPose),
+          emulatedPosition: raw.emulatedPosition === true,
           mappedPlaneCount: integer(mapped.planeCount),
           mappedAreaM2: number(mapped.areaM2, 0),
           pathDistanceM: number(mapped.pathDistanceM, 0),

@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import type { SlamPlaneSnapshot } from '../types.ts';
 import { ProgressiveSlamMapper, type WebXRPlaneLike } from './ProgressiveSlamMapper.ts';
 import type { ScanRecordReplay } from './ScanRecordReplay.ts';
@@ -44,7 +45,9 @@ export async function compareScanRecord(replay: ScanRecordReplay, signal: AbortS
           const matrix = poses.get(space);
           return matrix ? { transform: { matrix } } : null;
         },
-      }, reference);
+      }, reference, frame.viewerPose && !frame.emulatedPosition
+        ? new THREE.Vector3().fromArray(frame.viewerPose, 12)
+        : undefined);
       for (const sample of frame.depthInputs) {
         if (!sample) mapper.clearDepth();
         else {

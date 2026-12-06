@@ -67,8 +67,10 @@ export interface RelocalizationEventInfo {
   count: number;
   lastErrorMeters: number;
   lastErrorDeg: number;
+  remainingErrorMeters: number;
+  remainingErrorDeg: number;
   lastTimestamp: number;
-  reason: 'loop-closure' | 'origin-anchor' | 'manual';
+  reason: 'loop-closure' | 'origin-anchor' | 'reference-reset' | 'manual';
 }
 
 export interface SlamTelemetry {

@@ -11,6 +11,64 @@ export interface StructuralPlaneInput {
   normal: THREE.Vector3;
   /** Plane boundary polygon vertices in MapRoot space */
   polygon3D: THREE.Vector3[];
+  holes?: THREE.Vector3[][];
+  depth?: boolean;
+}
+
+const EDGE_EPSILON = 1e-5;
+
+function ringIntervals(
+  ring: readonly THREE.Vector3[],
+  origin: THREE.Vector3,
+  direction: THREE.Vector3,
+  across: THREE.Vector3,
+): [number, number][] {
+  const offsets = ring.map(point => {
+    const offset = point.clone().sub(origin);
+    return { along: offset.dot(direction), side: offset.dot(across) };
+  });
+  const crossings: number[] = [];
+  const intervals: [number, number][] = [];
+  for (let i = 0; i < offsets.length; i++) {
+    const a = offsets[i];
+    const b = offsets[(i + 1) % offsets.length];
+    const sideA = Math.abs(a.side) <= EDGE_EPSILON ? 0 : a.side;
+    const sideB = Math.abs(b.side) <= EDGE_EPSILON ? 0 : b.side;
+    if (sideA === 0 && sideB === 0) {
+      intervals.push([Math.min(a.along, b.along), Math.max(a.along, b.along)]);
+    } else if ((sideA > 0) !== (sideB > 0)) {
+      crossings.push(a.along + (b.along - a.along) * (sideA / (sideA - sideB)));
+    }
+  }
+  crossings.sort((a, b) => a - b);
+  for (let i = 1; i < crossings.length; i += 2) intervals.push([crossings[i - 1], crossings[i]]);
+  intervals.sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const interval of intervals) {
+    const last = merged.at(-1);
+    if (last && interval[0] <= last[1] + EDGE_EPSILON) last[1] = Math.max(last[1], interval[1]);
+    else merged.push(interval);
+  }
+  return merged;
+}
+
+function clipToPlane(plane: StructuralPlaneInput, origin: THREE.Vector3, direction: THREE.Vector3) {
+  const across = new THREE.Vector3().crossVectors(plane.normal, direction);
+  let intervals = ringIntervals(plane.polygon3D, origin, direction, across);
+  for (const ring of plane.holes ?? []) {
+    for (const [holeStart, holeEnd] of ringIntervals(ring, origin, direction, across)) {
+      const remaining: [number, number][] = [];
+      for (const [start, end] of intervals) {
+        if (end <= holeStart || start >= holeEnd) remaining.push([start, end]);
+        else {
+          if (start < holeStart) remaining.push([start, holeStart]);
+          if (end > holeEnd) remaining.push([holeEnd, end]);
+        }
+      }
+      intervals = remaining;
+    }
+  }
+  return intervals;
 }
 
 const MAX_EDGE_SEGMENTS = 1200;
@@ -127,7 +185,7 @@ export class PlaneIntersectionEdgeExtractor extends THREE.Group {
     const vertList: VertInfo[] = [];
 
     for (const p of planes) {
-      if (p.polygon3D.length < 3) continue;
+      if (p.depth || p.polygon3D.length < 3) continue;
 
       if (p.orientation === 'horizontal') {
         let sumY = 0;
@@ -282,6 +340,15 @@ export class PlaneIntersectionEdgeExtractor extends THREE.Group {
       }
     }
 
+    // Clip intersections involving fused depth to the observed polygons, including openings.
+    for (const [index, depth] of planes.entries()) {
+      if (!depth.depth) continue;
+      for (const [otherIndex, other] of planes.entries()) {
+        if (index === otherIndex || (other.depth && otherIndex < index)) continue;
+        this.pushClippedIntersection(depth, other);
+      }
+    }
+
     // 3. Step / Stair / Curb silhouette perimeter edges
     for (const h of horizList) {
       if (h.plane.category !== 'step') continue;
@@ -305,6 +372,29 @@ export class PlaneIntersectionEdgeExtractor extends THREE.Group {
 
     this.commitBuffer();
     return true;
+  }
+
+  private pushClippedIntersection(a: StructuralPlaneInput, b: StructuralPlaneInput) {
+    const direction = new THREE.Vector3().crossVectors(a.normal, b.normal);
+    const lengthSquared = direction.lengthSq();
+    if (lengthSquared < 0.42) return;
+    const origin = new THREE.Vector3().crossVectors(b.normal, direction).multiplyScalar(a.normal.dot(a.center))
+      .addScaledVector(new THREE.Vector3().crossVectors(direction, a.normal), b.normal.dot(b.center))
+      .multiplyScalar(1 / lengthSquared);
+    direction.normalize();
+    const intervalsA = clipToPlane(a, origin, direction);
+    const intervalsB = clipToPlane(b, origin, direction);
+    const includeIn2D = a.orientation !== b.orientation;
+    for (const [startA, endA] of intervalsA) {
+      for (const [startB, endB] of intervalsB) {
+        const start = Math.max(startA, startB);
+        const end = Math.min(endA, endB);
+        if (end - start < 0.16) continue;
+        const from = origin.clone().addScaledVector(direction, start);
+        const to = origin.clone().addScaledVector(direction, end);
+        this.pushSegment(from.x, from.y, from.z, to.x, to.y, to.z, 'crease', includeIn2D);
+      }
+    }
   }
 
   private pushSegment(

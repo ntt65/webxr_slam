@@ -24,6 +24,7 @@ function start() {
   // Enable WebXR SLAM features: plane-detection, mesh-detection, anchors, hit-test, dom-overlay
   // NOTE: Intentionally omit heavy depthMesh polling so Android Chrome stays cool and crash-free.
   options.fallbackToVR = false;
+  options.enableSimulator = false;
   options.enablePlaneDetection();
   options.world.enableMeshDetection();
   options.enableReticles();
