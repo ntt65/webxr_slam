@@ -97,6 +97,7 @@ export class AnchorPinManager extends THREE.Group {
     const localPoint = hit.point.clone();
     this.updateMatrixWorld(true);
     this.worldToLocal(localPoint);
+    const localNormal = hit.normal.clone().transformDirection(this.matrixWorld.clone().invert());
 
     const prev = this.anchors.length > 0 ? this.anchors[this.anchors.length - 1] : null;
     const distanceFromPrev = prev ? localPoint.distanceTo(prev.position) : null;
@@ -107,8 +108,7 @@ export class AnchorPinManager extends THREE.Group {
     // Composite 6-part Anchor Pin Group oriented along the surface normal
     const rootGroup = new THREE.Group();
     rootGroup.position.copy(localPoint);
-    const alignQuat = new THREE.Quaternion().setFromUnitVectors(_up, hit.normal);
-    rootGroup.quaternion.copy(alignQuat);
+    rootGroup.quaternion.setFromUnitVectors(_up, localNormal);
 
     // 1. Flush surface contact ring
     const contactRing = new THREE.Mesh(this.baseRingGeo, this.ringMat);
@@ -181,7 +181,7 @@ export class AnchorPinManager extends THREE.Group {
       children: [titleText, distanceText],
     });
     // Position label slightly above beacon head in map space
-    const labelOffset = hit.normal.clone().multiplyScalar(0.28);
+    const labelOffset = localNormal.clone().multiplyScalar(0.28);
     labelCard.position.copy(localPoint).add(labelOffset);
     labelCard.add(new xb.FaceCamera({ mode: 'spherical', smoothing: 1 }));
     this.add(labelCard);
@@ -191,7 +191,7 @@ export class AnchorPinManager extends THREE.Group {
     if (prev) {
       const segGeo = new THREE.BufferGeometry().setFromPoints([
         prev.position.clone().addScaledVector(prev.normal, 0.04),
-        localPoint.clone().addScaledVector(hit.normal, 0.04),
+        localPoint.clone().addScaledVector(localNormal, 0.04),
       ]);
       segmentLine = new THREE.Line(segGeo, this.segmentMat);
       segmentLine.computeLineDistances();
@@ -204,6 +204,7 @@ export class AnchorPinManager extends THREE.Group {
     try {
       const anchorMgr = xb.world?.anchors;
       if (anchorMgr && typeof XRRigidTransform !== 'undefined') {
+        const alignQuat = new THREE.Quaternion().setFromUnitVectors(_up, hit.normal);
         const pose = new XRRigidTransform(
           { x: hit.point.x, y: hit.point.y, z: hit.point.z, w: 1 },
           { x: alignQuat.x, y: alignQuat.y, z: alignQuat.z, w: alignQuat.w },
@@ -219,7 +220,7 @@ export class AnchorPinManager extends THREE.Group {
       id,
       index,
       position: localPoint.clone(),
-      normal: hit.normal.clone(),
+      normal: localNormal,
       surfaceLabel: hit.surfaceLabel,
       rootGroup,
       beaconHead,

@@ -1,8 +1,10 @@
 import 'fake-indexeddb/auto';
+import * as THREE from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deleteScanRecord, exportScanRecord, listScanRecords, ScanRecorder } from '../src/slam/ScanRecorder.ts';
 import { ScanRecordReplay } from '../src/slam/ScanRecordReplay.ts';
 import type { SlamTelemetry } from '../src/types.ts';
+import { ProgressiveSlamMapper, type WebXRPlaneLike } from '../src/slam/ProgressiveSlamMapper.ts';
 
 vi.mock('xrblocks', () => ({}));
 
@@ -91,10 +93,26 @@ describe('persistent scan recordings', () => {
     expect(replay.snapshotAt(120).planes[0].worldPolygon[1].x).toBe(1);
     expect(replay.snapshotAt(0).rawAreaM2).toBe(1);
 
+    expect(file.schemaVersion).toBe(2);
+    expect(new ScanRecordReplay(JSON.stringify({ ...file, schemaVersion: 1 })).frames).toHaveLength(3);
     frames[1].raw.planes[0].revision = 999;
     expect(() => new ScanRecordReplay(JSON.stringify(file))).toThrow('지오메트리 버전');
-    file.schemaVersion = 2;
+    file.schemaVersion = 3;
     expect(() => new ScanRecordReplay(JSON.stringify(file))).toThrow('기록 버전');
+  });
+
+  it('records the grid actually used, its pose and the observation phase in v2', async () => {
+    const recorder = new ScanRecorder('webxr', undefined, vi.fn());
+    const { frame } = observationFrame();
+    const grid = { width: 2, height: 2, projection: identity, view: identity, map: identity,
+      sampleOffset: [0.25, 0.75] as [number, number], millimeters: [0, 1000, 1100, 1200] };
+    recorder.recordDepthSample({ timeMs: 125, grids: [grid], hits: [] }, []);
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    await recorder.finish();
+    const [record] = await listScanRecords();
+    const replay = new ScanRecordReplay(await (await exportScanRecord(record.id)).text());
+    expect(replay.schemaVersion).toBe(2);
+    expect(replay.frames[0].depthInputs[0]?.grids[0]).toEqual(grid);
   });
 
   it('keeps overlapping session writes isolated', async () => {
@@ -127,6 +145,58 @@ describe('persistent scan recordings', () => {
     const results = await compareScanRecord(replay, new AbortController().signal);
     expect(results).toEqual([{ planeCount: 1, areaM2: 1 }, { planeCount: 1, areaM2: 1 }]);
     expect(replay.snapshotAt(120).telemetry.planeCount).toBe(0);
+  });
+
+  it.each([0.23, 0.32])('keeps a repeatedly observed %s m² wall and restores its selection', area => {
+    const mapper = new ProgressiveSlamMapper();
+    const wall = (): WebXRPlaneLike => ({
+      planeSpace: {} as XRSpace, orientation: 'vertical', lastChangedTime: 1,
+      polygon: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }, { x: 1, y: 0, z: -area }, { x: 0, y: 0, z: -area }],
+    });
+    const pose = new THREE.Matrix4().makeRotationX(Math.PI / 2).setPosition(0, 0, -2).elements;
+    const a = wall();
+    const b = wall();
+    const ingest = (planes: WebXRPlaneLike[], cameraX: number, missing?: XRSpace) =>
+      mapper.ingestObservations({
+        detectedPlanes: new Set(planes),
+        getPose: space => space === missing ? null : { transform: { matrix: pose } },
+      }, referenceSpace, new THREE.Vector3(cameraX, 0, 0));
+    const hit = () => mapper.raycastMappedFromRay(new THREE.Vector3(0.5, area / 2, 0), new THREE.Vector3(0, 0, -1));
+    try {
+      ingest([a], 0);
+      ingest([a], 0.2);
+      const id = hit()?.planeId;
+      expect(id).toBeDefined();
+      ingest([a, b], 0.2, a.planeSpace);
+      expect(hit()?.planeId).not.toBe(id);
+      ingest([a], 0.2);
+      expect(hit()?.planeId).toBe(id);
+      ingest([], 0.2);
+      expect(mapper.getCoverage().nativeWall).toBeCloseTo(area);
+      expect(hit()).toBeNull();
+      ingest([a], 0.2);
+      expect(hit()?.planeId).toBe(id);
+      ingest([], 0.2);
+      ingest([b], 0.2);
+      expect(mapper.getAggregateStats().wallCount).toBe(1);
+      expect(mapper.getCoverage().nativeWall).toBeCloseTo(area);
+      ingest([], 0.2);
+      expect(mapper.getAggregateStats().wallCount).toBe(1);
+    } finally { mapper.dispose(); }
+  });
+
+  it('does not archive a small wall observed from only one position', () => {
+    const mapper = new ProgressiveSlamMapper();
+    const { plane } = observationFrame();
+    const smallWall = { ...plane, orientation: 'vertical', polygon: plane.polygon.map(p => ({ ...p, x: p.x * 0.23 })) };
+    const frame = { detectedPlanes: new Set([smallWall]), getPose: () => ({ transform: { matrix: identity } }) };
+    try {
+      mapper.ingestObservations(frame, referenceSpace, new THREE.Vector3());
+      mapper.ingestObservations(frame, referenceSpace, new THREE.Vector3(0.04, 0, 0));
+      frame.detectedPlanes.clear();
+      mapper.ingestObservations(frame, referenceSpace);
+      expect(mapper.getAggregateStats().planeCount).toBe(0);
+    } finally { mapper.dispose(); }
   });
 
   it('replays supplemental observations and clears their map on reset', async () => {

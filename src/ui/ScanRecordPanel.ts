@@ -1,3 +1,4 @@
+import type { SlamPlaneSnapshot } from '../types.ts';
 import { deleteScanRecord, exportScanRecord, listScanRecords } from '../slam/ScanRecorder.ts';
 import { MAX_REPLAY_FILE_BYTES, ScanRecordReplay } from '../slam/ScanRecordReplay.ts';
 import { renderSlamMap2D } from './SlamMapCanvasRenderer.ts';
@@ -22,7 +23,7 @@ export class ScanRecordPanel {
   private readonly play = this.button('재생', async () => this.togglePlayback());
   private readonly comparison = document.createElement('p');
   private comparisonRun?: AbortController;
-  private comparisonResults?: Array<{ planeCount: number; areaM2: number }>;
+  private comparisonResults?: Array<{ planeCount: number; areaM2: number; depth?: SlamPlaneSnapshot[]; summaryOnly?: boolean }>;
   private replay?: ScanRecordReplay;
   private elapsedMs = 0;
   private renderedFrame = -1;
@@ -100,10 +101,12 @@ export class ScanRecordPanel {
       this.comparison.textContent = '';
       this.replay = replay;
       this.renderedFrame = -1;
-      this.replayTitle.textContent = `${new Date(replay.startedAt).toLocaleString()} 스캔 재생`;
+      this.replayTitle.textContent = `${new Date(replay.startedAt).toLocaleString()} 스캔 재생 · v${replay.schemaVersion}${replay.depthInputEndMs === undefined ? '' : ' · ' + formatTime(replay.depthInputEndMs) + '부터 요약'}`;
       this.measurement.textContent = [10, 30, 60].flatMap(seconds => {
         const sample = replay.measurementAt(seconds);
-        return sample ? [`${seconds}초 · ${sample.areaM2.toFixed(2)}㎡ · 보완점 ${sample.supplementalPoints}개${sample.sampledFps === null ? '' : ` · 약 ${Math.round(sample.sampledFps)} FPS`}`] : [];
+        const c = sample?.coverage;
+        const coverage = c ? ` · 바닥 ${(c.nativeFloor + c.addedFloor).toFixed(2)}㎡ (+${c.addedFloor.toFixed(2)}) · 벽 ${(c.nativeWall + c.addedWall).toFixed(2)}㎡ (+${c.addedWall.toFixed(2)})` : '';
+        return sample ? [`${seconds}초 · ${sample.areaM2.toFixed(2)}㎡${coverage}${replay.schemaVersion === 1 ? ' · 보완점 ' + sample.supplementalPoints + '개' : ''}${sample.sampledFps === null ? '' : ` · 약 ${Math.round(sample.sampledFps)} FPS`}`] : [];
       }).join(' / ');
       this.timeline.max = String(replay.durationMs);
       this.markers.replaceChildren(new Option('문제 표시로 이동', ''));
@@ -131,18 +134,22 @@ export class ScanRecordPanel {
     if (frameIndex === this.renderedFrame) return;
     this.renderedFrame = frameIndex;
     const { telemetry, planes, trail, meshEdges, rawPlaneCount, rawAreaM2, unposedPlaneCount, meshCount, sampledMeshes, observations } = replay.snapshotAt(this.elapsedMs);
+    const compared = this.comparisonResults?.[frameIndex];
+    if (compared?.depth && !compared.summaryOnly) planes.push(...compared.depth);
     if (this.context) {
       renderSlamMap2D(this.context, this.canvas.width, this.canvas.height, telemetry, planes, trail, [],
         { mode: 'north-up', autoFit: true, showFovCone: false }, meshEdges, observations);
     }
     this.metrics.textContent = `관측 평면 ${rawPlaneCount}개 (${rawAreaM2.toFixed(2)}㎡) · 앱 반영 ${telemetry.planeCount}개 (${telemetry.totalAreaM2.toFixed(2)}㎡) · 포즈 없음 ${unposedPlaneCount}개 · 메시 ${meshCount}개${sampledMeshes ? ' (일부 표시)' : ''}`;
+    const firstWall = replay.frames[frameIndex].firstWallMs;
+    if (firstWall !== undefined) this.metrics.textContent += ' · 첫 벽 ' + formatTime(firstWall);
     this.showComparison();
   }
 
   private async compare() {
     const replay = this.replay;
     if (!replay) return;
-    if (!replay.frames.some(frame => frame.planeApiAvailable)) {
+    if (!replay.frames.some(frame => frame.planeApiAvailable || frame.depthInputs.some(input => input?.grids.length))) {
       this.comparison.textContent = '이 기록에는 평면 감지 입력이 없습니다.';
       return;
     }
@@ -155,7 +162,8 @@ export class ScanRecordPanel {
       const results = await compareScanRecord(replay, run.signal);
       if (run.signal.aborted) return;
       this.comparisonResults = results;
-      this.showComparison();
+      this.renderedFrame = -1;
+      this.seek(this.elapsedMs);
     } catch (error) {
       if (!run.signal.aborted) this.comparison.textContent = error instanceof Error ? error.message : String(error);
     }
@@ -163,7 +171,8 @@ export class ScanRecordPanel {
 
   private showComparison() {
     const result = this.comparisonResults?.[this.renderedFrame];
-    if (result) this.comparison.textContent = `현재 코드 · 평면 ${result.planeCount}개 (${result.areaM2.toFixed(2)}㎡)`;
+    if (result?.summaryOnly) this.comparison.textContent = '이 구간은 당시 측정값만 저장했습니다.';
+    else if (result) this.comparison.textContent = `현재 코드 · 평면 ${result.planeCount}개 (${result.areaM2.toFixed(2)}㎡)`;
   }
 
   private togglePlayback() {
