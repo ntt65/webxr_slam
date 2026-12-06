@@ -380,6 +380,44 @@ canvas {
 }
 
 /* Full Map Overview Canvas on Home Screen */
+.slam-records-card {
+  margin-top: 18px;
+}
+
+.slam-records-message {
+  font-size: 0.8rem;
+  color: #94a3b8;
+}
+
+.slam-records-list {
+  display: grid;
+  gap: 12px;
+  max-height: 360px;
+  overflow: auto;
+}
+
+.slam-record-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 0;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.slam-record-row > div:first-child {
+  display: grid;
+  gap: 4px;
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.slam-record-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
 .slam-overview-canvas-wrap {
   position: relative;
   width: 100%;

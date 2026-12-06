@@ -9,6 +9,7 @@ import {
 import { PathTrailVisualizer } from './slam/PathTrailVisualizer.ts';
 import { PlaneIntersectionEdgeExtractor } from './slam/PlaneIntersectionEdgeExtractor.ts';
 import { ProgressiveSlamMapper } from './slam/ProgressiveSlamMapper.ts';
+import { ScanRecorder } from './slam/ScanRecorder.ts';
 import type {
   AppScreenState,
   MinimapOrientationMode,
@@ -59,6 +60,14 @@ export class SlamMapperScene extends xb.Script {
   private pendingCardPlacementFrames = 0;
   private endingSessionPromise: Promise<void> | null = null;
   private isLaunchingSession = false;
+  private scanRecorder?: ScanRecorder;
+  private recordingGeneration = 0;
+  private recordingReferenceSpace?: XRReferenceSpace;
+  private readonly onRecordingReset = (event: XRReferenceSpaceEvent) => {
+    this.scanRecorder?.recordEvent('reference-space-reset', {
+      transform: event.transform ? Array.from(event.transform.matrix) : null,
+    });
+  };
 
   private lastMotion: MotionGateSnapshot = {
     angularSpeedDegPerSec: 0,
@@ -176,6 +185,12 @@ export class SlamMapperScene extends xb.Script {
         onPinAtCrosshair: () => void this.handlePinAtCrosshair(),
         onClearAnchors: () => this.handleClearAnchors(),
         onResetMap: () => this.handleResetMap(false),
+        onMarkScanProblem: () => {
+          const recorded = this.scanRecorder?.recordEvent('problem-marker');
+          this.hudOverlay?.showToast(recorded
+            ? '현재 시점을 스캔 기록에 표시했습니다.'
+            : '스캔 기록 상태를 확인해 주세요.');
+        },
       },
     );
 
@@ -324,6 +339,7 @@ export class SlamMapperScene extends xb.Script {
       void this.slamMapper?.attachXRSession(session);
       this.driftRelocalizer?.attachReferenceSpace(xb.core.renderer.xr?.getReferenceSpace?.());
     }
+    this.startScanRecording(session);
 
     // Render 2D minimap and HUD immediately on frame 0 so it never starts blank
     this.hudThrottleAccum = 0;
@@ -355,6 +371,7 @@ export class SlamMapperScene extends xb.Script {
     this.pathTrail?.reset();
     this.driftRelocalizer?.reset();
 
+    this.startScanRecording();
     this.hudThrottleAccum = 0;
     this.pushLiveTelemetry(xb.core.camera);
     this.hudOverlay?.showToast('XR 시뮬레이터 미리보기 모드');
@@ -366,6 +383,7 @@ export class SlamMapperScene extends xb.Script {
       return;
     }
 
+    void this.finishScanRecording('session-end');
     this.isLaunchingSession = false;
     this.endingSessionPromise = null;
     this.homeOverlay?.setBusy(false);
@@ -483,6 +501,7 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private handleReturnHome() {
+    void this.finishScanRecording('home');
     this.settingsOverlay?.close();
     this.screenState = 'home';
     this.spatialCard?.setVisible(false);
@@ -492,6 +511,7 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private handleFinishSession() {
+    void this.finishScanRecording('finish');
     this.settingsOverlay?.close();
     this.screenState = 'finished';
     this.spatialCard?.setVisible(false);
@@ -547,6 +567,7 @@ export class SlamMapperScene extends xb.Script {
     if (!this.slamMapper) return;
     const next = !this.slamMapper.isMapLocked();
     this.slamMapper.setMapLocked(next);
+    this.scanRecorder?.recordEvent('map-lock', { locked: next });
     if (this.settingsOverlay?.isOpen()) {
       this.settingsOverlay.sync(this.buildTelemetry(xb.core.camera));
     }
@@ -559,6 +580,7 @@ export class SlamMapperScene extends xb.Script {
 
   private handleRecalibratePose() {
     if (!this.driftRelocalizer) return;
+    this.scanRecorder?.recordEvent('manual-recalibration');
     this.driftRelocalizer.recalibrateNow(xb.core.camera);
   }
 
@@ -582,6 +604,7 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private handleResetMap(refreshHome: boolean) {
+    this.scanRecorder?.recordEvent('map-reset');
     this.slamMapper?.resetMap();
     this.edgeExtractor?.reset();
     if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
@@ -654,6 +677,31 @@ export class SlamMapperScene extends xb.Script {
     this.homeOverlay?.showNotice(
       '이 브라우저에서는 WebXR AR 카메라를 지원하지 않습니다. Android Chrome(HTTPS)에서 열어주세요.',
     );
+  }
+
+  private startScanRecording(session?: XRSession) {
+    void this.finishScanRecording('restart');
+    const generation = ++this.recordingGeneration;
+    try {
+      this.scanRecorder = new ScanRecorder(this.mode, session, (message) => {
+        if (generation !== this.recordingGeneration) return;
+        this.hudOverlay?.setRecordingStatus(message);
+        this.spatialCard?.setRecordingStatus(message);
+        if (message.includes('중단') || message.includes('한도')) this.hudOverlay?.showToast(message);
+      });
+    } catch (error) {
+      this.hudOverlay?.setRecordingStatus(`기록 시작 실패 · ${String(error)}`);
+    }
+  }
+
+  private async finishScanRecording(reason: string) {
+    const recorder = this.scanRecorder;
+    this.scanRecorder = undefined;
+    this.recordingReferenceSpace?.removeEventListener('reset', this.onRecordingReset);
+    this.recordingReferenceSpace = undefined;
+    if (!recorder) return;
+    await recorder.finish(reason);
+    this.homeOverlay?.refreshScanRecords();
   }
 
   update() {
@@ -729,6 +777,21 @@ export class SlamMapperScene extends xb.Script {
 
     // 5. Animate Anchor Pins & Distance Labels
     this.anchorManager?.updateAnchors(dt, camera);
+
+    if (this.scanRecorder) {
+      const referenceSpace = xb.core.renderer.xr.getReferenceSpace?.() ?? null;
+      if (referenceSpace && referenceSpace !== this.recordingReferenceSpace) {
+        this.recordingReferenceSpace?.removeEventListener('reset', this.onRecordingReset);
+        this.recordingReferenceSpace = referenceSpace;
+        referenceSpace.addEventListener('reset', this.onRecordingReset);
+      }
+      this.scanRecorder.captureFrame(
+        xb.core.currentFrame,
+        referenceSpace,
+        this.buildTelemetry(camera),
+        this.mapRoot.matrixWorld.elements,
+      );
+    }
 
     // 6. Throttled HUD & Spatial Card Telemetry (~15 Hz)
     this.hudThrottleAccum += dt;
@@ -820,6 +883,7 @@ export class SlamMapperScene extends xb.Script {
   dispose() {
     window.removeEventListener('resize', this.onViewportResize);
     window.removeEventListener('orientationchange', this.onViewportResize);
+    void this.finishScanRecording('dispose');
 
     const renderer = xb.core.renderer;
     if (renderer instanceof THREE.WebGLRenderer) {

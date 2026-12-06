@@ -20,6 +20,7 @@ export interface DesktopHudCallbacks {
   onPinAtCrosshair: () => void;
   onClearAnchors: () => void;
   onResetMap: () => void;
+  onMarkScanProblem: () => void;
 }
 
 /**
@@ -58,6 +59,7 @@ export class DesktopHudOverlay {
   private readonly edgeToggleBtn: HTMLButtonElement;
   private readonly mapLockBtn: HTMLButtonElement;
   private isCollapsed = false;
+  private readonly recordingStatus = document.createElement('div');
 
   constructor(
     initialOpacity: number,
@@ -281,6 +283,9 @@ export class DesktopHudOverlay {
       callbacks.onClearAnchors(),
     );
     const resetBtn = this.makeButton('초기화', 'slam-btn', () => callbacks.onResetMap());
+    const markProblemBtn = this.makeButton('문제 표시', 'slam-btn', () => callbacks.onMarkScanProblem());
+    this.recordingStatus.className = 'slam-help-line';
+    this.recordingStatus.setAttribute('role', 'status');
     const finishBtn = this.makeButton('스캔 종료', 'slam-btn is-danger', () =>
       callbacks.onFinishSession(),
     );
@@ -299,6 +304,8 @@ export class DesktopHudOverlay {
       clearPinsBtn,
       resetBtn,
       finishBtn,
+      markProblemBtn,
+      this.recordingStatus,
       helpLine,
     );
 
@@ -360,6 +367,10 @@ export class DesktopHudOverlay {
       this.toastEl.classList.remove('is-visible');
       this.toastTimeout = null;
     }, 2600);
+  }
+
+  setRecordingStatus(message: string) {
+    this.recordingStatus.textContent = message;
   }
 
   update(

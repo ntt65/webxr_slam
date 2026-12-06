@@ -1,0 +1,136 @@
+import 'fake-indexeddb/auto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { deleteScanRecord, exportScanRecord, listScanRecords, ScanRecorder } from '../src/slam/ScanRecorder.ts';
+import type { SlamTelemetry } from '../src/types.ts';
+
+const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const referenceSpace = {} as XRReferenceSpace;
+const telemetry = {
+  mode: 'webxr',
+  planeCount: 1,
+  totalAreaM2: 1,
+  pathDistanceM: 2,
+  cameraPosition: { toArray: () => [0, 1.5, 0] },
+  trackingState: 'Tracking',
+  mapLocked: false,
+  gridOpacity: 0.72,
+  fastTurningGated: false,
+  edgeSegmentCount: 0,
+  anchorCount: 0,
+} as SlamTelemetry;
+
+function observationFrame() {
+  const plane = {
+    planeSpace: {} as XRSpace,
+    polygon: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }, { x: 1, y: 0, z: 1 }, { x: 0, y: 0, z: 1 }],
+    orientation: 'horizontal',
+    lastChangedTime: 1,
+  };
+  const frame = {
+    detectedPlanes: new Set([plane]),
+    detectedMeshes: new Set(),
+    getViewerPose: () => null,
+    getPose: () => ({ transform: { matrix: identity } }),
+  } as unknown as XRFrame;
+  return { plane, frame };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['performance', 'setInterval', 'clearInterval'] });
+  vi.stubGlobal('window', globalThis);
+  vi.stubGlobal('navigator', { userAgent: 'scan-recorder-test' });
+  vi.stubGlobal('location', { origin: 'https://scan.test' });
+  vi.stubGlobal('document', { querySelector: () => null });
+  vi.stubGlobal('innerWidth', 400);
+  vi.stubGlobal('innerHeight', 800);
+});
+
+afterEach(async () => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  for (const record of await listScanRecords()) await deleteScanRecord(record.id);
+});
+
+describe('persistent scan recordings', () => {
+  it('exports raw observations, mapped results and geometry revisions after completion', async () => {
+    const recorder = new ScanRecorder('webxr', undefined, vi.fn());
+    const { plane, frame } = observationFrame();
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    vi.advanceTimersByTime(120);
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    plane.lastChangedTime = 2;
+    plane.polygon[1].x = 2;
+    vi.advanceTimersByTime(120);
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    recorder.recordEvent('problem-marker');
+    await recorder.finish();
+    await recorder.finish();
+
+    const records = await listScanRecords();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ status: 'completed', frameCount: 3, eventCount: 3 });
+    const file = JSON.parse(await (await exportScanRecord(records[0].id)).text());
+    const entries = file.chunks.flatMap((chunk: { entries: unknown[] }) => chunk.entries);
+    const frames = entries.filter((entry: { type: string }) => entry.type === 'frame');
+    expect(frames[0].raw.planeAreaM2).toBe(1);
+    expect(frames[0].mapped.areaM2).toBe(1);
+    expect(frames[0].raw.planes[0].polygon[1][0]).toBe(1);
+    expect(frames[1].raw.planes[0].polygon).toBeUndefined();
+    expect(frames[1].raw.planes[0].revision).toBe(1);
+    expect(frames[2].raw.planes[0].revision).toBe(2);
+    expect(frames[2].raw.planes[0].polygon[1][0]).toBe(2);
+  });
+
+  it('keeps overlapping session writes isolated', async () => {
+    const first = new ScanRecorder('webxr', undefined, vi.fn());
+    first.recordEvent('first-only');
+    const finishing = first.finish();
+    const second = new ScanRecorder('simulator', undefined, vi.fn());
+    second.recordEvent('second-only');
+    await Promise.all([finishing, second.finish()]);
+    const records = await listScanRecords();
+    expect(records).toHaveLength(2);
+    for (const record of records) {
+      const text = await (await exportScanRecord(record.id)).text();
+      expect(text).toContain(record.mode === 'webxr' ? 'first-only' : 'second-only');
+      expect(text).not.toContain(record.mode === 'webxr' ? 'second-only' : 'first-only');
+    }
+  });
+
+  it('retains committed entries when a later frame fails', async () => {
+    const status = vi.fn();
+    const recorder = new ScanRecorder('webxr', undefined, status);
+    const { frame } = observationFrame();
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    vi.advanceTimersByTime(120);
+    const badFrame = { getViewerPose: () => { throw new Error('lost-frame'); } } as unknown as XRFrame;
+    expect(() => recorder.captureFrame(badFrame, referenceSpace, telemetry, identity)).not.toThrow();
+    await recorder.finish();
+    const [record] = await listScanRecords();
+    expect(record).toMatchObject({ status: 'error', error: 'lost-frame', frameCount: 1 });
+    expect(status).toHaveBeenCalledWith(expect.stringContaining('lost-frame'));
+  });
+
+  it('preserves interruption status when the queue limit is exceeded', async () => {
+    const recorder = new ScanRecorder('webxr', undefined, vi.fn());
+    expect(recorder.recordEvent('too-large', 'x'.repeat(4 * 1024 * 1024))).toBe(false);
+    await recorder.finish();
+    const [record] = await listScanRecords();
+    expect(record.status).toBe('interrupted');
+    expect(record.eventCount).toBe(1);
+    expect(await (await exportScanRecord(record.id)).text()).not.toContain('too-large');
+  });
+
+  it('protects an active writer and deletes its completed data atomically', async () => {
+    const recorder = new ScanRecorder('webxr', undefined, vi.fn());
+    await recorder.flush();
+    const records = await listScanRecords();
+    expect(records).toHaveLength(1);
+    await expect(deleteScanRecord(records[0].id)).rejects.toThrow('저장');
+    await recorder.finish();
+    await deleteScanRecord(records[0].id);
+    expect(await listScanRecords()).toHaveLength(0);
+    await expect(exportScanRecord(records[0].id)).rejects.toThrow('찾을 수');
+  });
+});

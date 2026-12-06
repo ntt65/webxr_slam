@@ -7,6 +7,7 @@ import type {
   SlamTelemetry,
 } from '../types.ts';
 import { renderSlamMap2D } from './SlamMapCanvasRenderer.ts';
+import { ScanRecordPanel } from './ScanRecordPanel.ts';
 
 export interface MainHomeCallbacks {
   onGridOpacityChange: (opacity: number) => void;
@@ -51,6 +52,7 @@ export class MainHomeOverlay {
   private readonly statReloc: HTMLSpanElement;
   private readonly anchorList: HTMLDivElement;
   private isBusy = false;
+  private readonly records = new ScanRecordPanel();
 
   constructor(
     initialOpacity: number,
@@ -254,7 +256,7 @@ export class MainHomeOverlay {
     mapCard.append(mapTitle, canvasWrap, statsGrid, this.anchorList);
 
     grid.append(settingsCard, mapCard);
-    shell.append(header, this.finishBanner, grid);
+    shell.append(header, this.finishBanner, grid, this.records.element);
     this.root.appendChild(shell);
     this.root.addEventListener('beforexrselect', (e) => {
       e.preventDefault();
@@ -295,6 +297,11 @@ export class MainHomeOverlay {
 
   setVisible(visible: boolean) {
     this.root.classList.toggle('is-hidden', !visible);
+    if (visible) void this.records.refresh();
+  }
+
+  refreshScanRecords() {
+    void this.records.refresh();
   }
 
   setBusy(busy: boolean, label?: string) {
@@ -406,6 +413,7 @@ export class MainHomeOverlay {
   }
 
   dispose() {
+    this.records.dispose();
     this.root.remove();
   }
 }
