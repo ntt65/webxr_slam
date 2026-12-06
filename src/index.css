@@ -416,6 +416,24 @@ canvas {
   display: flex;
   gap: 8px;
   align-items: center;
+  flex-wrap: wrap;
+}
+
+.slam-record-replay {
+  margin-block: 16px;
+}
+
+.slam-record-replay canvas {
+  display: block;
+  width: 100%;
+  max-width: 640px;
+  height: auto;
+  margin-block: 8px;
+}
+
+.slam-record-transport .slam-range {
+  flex: 1;
+  min-width: 80px;
 }
 
 .slam-overview-canvas-wrap {

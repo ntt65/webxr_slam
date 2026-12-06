@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deleteScanRecord, exportScanRecord, listScanRecords, ScanRecorder } from '../src/slam/ScanRecorder.ts';
+import { ScanRecordReplay } from '../src/slam/ScanRecordReplay.ts';
 import type { SlamTelemetry } from '../src/types.ts';
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -70,7 +71,8 @@ describe('persistent scan recordings', () => {
     const records = await listScanRecords();
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({ status: 'completed', frameCount: 3, eventCount: 3 });
-    const file = JSON.parse(await (await exportScanRecord(records[0].id)).text());
+    const text = await (await exportScanRecord(records[0].id)).text();
+    const file = JSON.parse(text);
     const entries = file.chunks.flatMap((chunk: { entries: unknown[] }) => chunk.entries);
     const frames = entries.filter((entry: { type: string }) => entry.type === 'frame');
     expect(frames[0].raw.planeAreaM2).toBe(1);
@@ -80,6 +82,17 @@ describe('persistent scan recordings', () => {
     expect(frames[1].raw.planes[0].revision).toBe(1);
     expect(frames[2].raw.planes[0].revision).toBe(2);
     expect(frames[2].raw.planes[0].polygon[1][0]).toBe(2);
+
+    const replay = new ScanRecordReplay(text);
+    expect(replay.problemTimes).toHaveLength(1);
+    expect(replay.snapshotAt(replay.problemTimes[0]).planes[0].worldPolygon[1].x).toBe(2);
+    expect(replay.snapshotAt(120).planes[0].worldPolygon[1].x).toBe(1);
+    expect(replay.snapshotAt(0).rawAreaM2).toBe(1);
+
+    frames[1].raw.planes[0].revision = 999;
+    expect(() => new ScanRecordReplay(JSON.stringify(file))).toThrow('지오메트리 버전');
+    file.schemaVersion = 2;
+    expect(() => new ScanRecordReplay(JSON.stringify(file))).toThrow('기록 버전');
   });
 
   it('keeps overlapping session writes isolated', async () => {

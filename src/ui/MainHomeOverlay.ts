@@ -298,6 +298,7 @@ export class MainHomeOverlay {
   setVisible(visible: boolean) {
     this.root.classList.toggle('is-hidden', !visible);
     if (visible) void this.records.refresh();
+    else this.records.closeReplay();
   }
 
   refreshScanRecords() {
