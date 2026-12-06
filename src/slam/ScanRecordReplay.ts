@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import type { EdgeSegment2D, SlamPlaneSnapshot, SlamTelemetry } from '../types.ts';
+import type { StoredSlamPlane } from './ProgressiveSlamMapper.ts';
+import { validCheckpointPlanes } from './ScanSessionCheckpoint.ts';
 
 export const MAX_REPLAY_FILE_BYTES = 24 * 1024 * 1024;
 const MAX_ENTRIES = 100_000;
@@ -32,6 +34,7 @@ interface ReplayFrame {
   pathDistanceM: number;
   mapLocked: boolean;
   planeApiAvailable: boolean;
+  checkpointPlanes?: StoredSlamPlane[];
 }
 
 export interface ReplaySnapshot {
@@ -142,6 +145,7 @@ export class ScanRecordReplay {
     let elapsedMs = 0;
     let epoch = 0;
     let entryCount = 0;
+    let checkpointPlanes: StoredSlamPlane[] | undefined;
 
     for (const [sequence, rawChunk] of array(file.chunks).entries()) {
       const chunk = object(rawChunk);
@@ -154,6 +158,11 @@ export class ScanRecordReplay {
           const name = optionalText(entry.name);
           if (name === 'problem-marker') problemTimes.push(elapsedMs);
           if (name === 'reference-space-reset' || name === 'map-reset') epoch++;
+          if (name === 'checkpoint-restored' && entry.detail) {
+            const planes = object(entry.detail).planes;
+            if (validCheckpointPlanes(planes)) checkpointPlanes = planes;
+          }
+          if (name === 'map-reset') checkpointPlanes = undefined;
           continue;
         }
         if (entry.type !== 'frame') throw new Error('지원하지 않는 기록 항목입니다.');
@@ -216,7 +225,9 @@ export class ScanRecordReplay {
           pathDistanceM: number(mapped.pathDistanceM, 0),
           mapLocked: mapped.mapLocked === true,
           planeApiAvailable: raw.planeApiAvailable === true,
+          checkpointPlanes,
         });
+        checkpointPlanes = undefined;
       }
     }
     if (frames.length === 0) throw new Error('이 기록에는 재생할 프레임이 없습니다.');

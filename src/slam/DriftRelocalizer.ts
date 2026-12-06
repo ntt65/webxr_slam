@@ -192,6 +192,13 @@ export class DriftRelocalizer {
     this.mapRoot.updateMatrixWorld(true);
   }
 
+  alignMap(transform: THREE.Matrix4) {
+    this.referenceBasis.copy(transform);
+    this.inverseReferenceBasis.copy(transform).invert();
+    this.hasPrevPose = false;
+    this.applyMapTransform();
+  }
+
   detachReferenceSpace() {
     if (this.boundRefSpace && this.refSpaceResetHandler) {
       this.boundRefSpace.removeEventListener('reset', this.refSpaceResetHandler);

@@ -68,6 +68,14 @@ interface PlaneRecord {
   outlineMaterial: THREE.LineBasicMaterial;
 }
 
+export interface StoredSlamPlane {
+  matrix: number[];
+  hull: Vec2Point[];
+  label: string;
+  category: PlaneCategory;
+  orientation: PlaneOrientation;
+}
+
 export interface ProgressiveSlamCallbacks {
   onFirstStableHit?: (mapPoint: THREE.Vector3) => void;
   onPlaneLocked?: (id: string, center: THREE.Vector3, normal: THREE.Vector3) => void;
@@ -361,6 +369,34 @@ export class ProgressiveSlamMapper extends THREE.Group {
       });
     }
     return out;
+  }
+
+  checkpointPlanes(): StoredSlamPlane[] {
+    return [...this.planes.values()].filter(record => record.materialized && record.locked)
+      .slice(-128).map(record => ({
+        matrix: record.localMatrix.toArray(),
+        hull: record.displayHull2D.map(point => ({ ...point })),
+        label: record.label,
+        category: record.category,
+        orientation: record.orientation,
+      }));
+  }
+
+  restoreCheckpointPlanes(planes: readonly StoredSlamPlane[]) {
+    for (const plane of planes) {
+      _localMat.fromArray(plane.matrix).decompose(_posePos, _poseQuat, _poseScale);
+      const id = `restored_plane_${++this.xrPlaneSeq}`;
+      const record = this.createPlaneRecord(id, plane.label, plane.category, plane.orientation, _posePos, _poseQuat);
+      record.displayHull2D = plane.hull;
+      record.areaM2 = computePolygonArea(plane.hull);
+      record.tracked = false;
+      record.locked = true;
+      record.lockedNotified = true;
+      record.materialized = true;
+      record.group.visible = false;
+      this.planes.set(id, record);
+    }
+    this.topologyVersion++;
   }
 
   async attachXRSession(session: XRSession) {

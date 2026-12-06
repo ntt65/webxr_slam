@@ -11,6 +11,7 @@ import { PlaneIntersectionEdgeExtractor } from './slam/PlaneIntersectionEdgeExtr
 import { ProgressiveSlamMapper } from './slam/ProgressiveSlamMapper.ts';
 import { ScanRecorder } from './slam/ScanRecorder.ts';
 import { SurfaceObservationMapper } from './slam/SurfaceObservationMapper.ts';
+import { ScanSessionCheckpoint } from './slam/ScanSessionCheckpoint.ts';
 import type {
   AppScreenState,
   MinimapOrientationMode,
@@ -43,6 +44,7 @@ const _fallbackCamPos = new THREE.Vector3();
 export class SlamMapperScene extends xb.Script {
   private mapRoot = new THREE.Group();
   private readonly surfaceObservations = new SurfaceObservationMapper();
+  private readonly checkpoint = new ScanSessionCheckpoint();
   private slamMapper?: ProgressiveSlamMapper;
   private edgeExtractor?: PlaneIntersectionEdgeExtractor;
   private pathTrail?: PathTrailVisualizer;
@@ -344,6 +346,7 @@ export class SlamMapperScene extends xb.Script {
     this.driftRelocalizer?.reset();
 
     if (session) {
+      this.checkpoint.start(session);
       void this.surfaceObservations.attachSession(session);
       void this.slamMapper?.attachXRSession(session);
       this.driftRelocalizer?.attachReferenceSpace(xb.core.renderer.xr?.getReferenceSpace?.());
@@ -399,6 +402,7 @@ export class SlamMapperScene extends xb.Script {
     this.mode = 'idle';
     this.slamMapper?.detachXRSession();
     this.surfaceObservations.detach();
+    this.checkpoint.stop();
     this.driftRelocalizer?.detachReferenceSpace();
     this.spatialCard?.setVisible(false);
     this.settingsOverlay?.close();
@@ -614,6 +618,7 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private handleResetMap(refreshHome: boolean) {
+    this.checkpoint.clear();
     this.surfaceObservations.reset();
     this.scanRecorder?.recordEvent('map-reset');
     this.slamMapper?.resetMap();
@@ -739,6 +744,20 @@ export class SlamMapperScene extends xb.Script {
     }
 
     // 1. Motion analysis, fast-turn gating & Origin Anchor drift compensation
+    const frame = xb.core.currentFrame;
+    const referenceSpace = xb.core.renderer.xr.getReferenceSpace?.() ?? null;
+    if (this.mode === 'webxr' && referenceSpace) this.driftRelocalizer?.attachReferenceSpace(referenceSpace);
+    if (frame && referenceSpace && this.slamMapper && this.checkpoint.waiting) {
+      const resumed = this.checkpoint.restore(frame, referenceSpace);
+      if (resumed) {
+        this.driftRelocalizer?.alignMap(resumed.transform);
+        this.slamMapper.restoreCheckpointPlanes(resumed.planes);
+        this.scanRecorder?.recordEvent('checkpoint-restored', { planes: resumed.planes });
+        this.hudOverlay?.showToast('이전 공간 지도를 이어서 스캔합니다.');
+      } else if (!this.checkpoint.waiting) {
+        this.hudOverlay?.showToast('이전 지도의 위치를 찾지 못해 새 스캔을 시작합니다.');
+      }
+    }
     if (this.driftRelocalizer) {
       this.lastMotion = this.driftRelocalizer.update(
         dt,
@@ -758,7 +777,7 @@ export class SlamMapperScene extends xb.Script {
     }
 
     // 2. Pure WebXR AR Plane & Mesh Sync (1:1 Map + lastChangedTime gating)
-    if (this.slamMapper) {
+    if (this.slamMapper && !this.checkpoint.waiting) {
       const simPlanes = this.mode === 'simulator' ? (xb.world?.planes?.get() ?? []) : undefined;
       this.slamMapper.updateSlam(
         dt,
@@ -784,15 +803,15 @@ export class SlamMapperScene extends xb.Script {
     }
 
     // 4. Record 6DoF Trajectory Trail in MapRoot frame
-    this.pathTrail?.sampleMapPosition(this.lastMotion.mapSpaceCameraPos);
+    if (!this.checkpoint.waiting) this.pathTrail?.sampleMapPosition(this.lastMotion.mapSpaceCameraPos);
 
     // 5. Animate Anchor Pins & Distance Labels
     this.anchorManager?.updateAnchors(dt, camera);
-    const frame = xb.core.currentFrame;
-    const referenceSpace = xb.core.renderer.xr.getReferenceSpace?.() ?? null;
-    if (this.mode === 'webxr' && referenceSpace) this.driftRelocalizer?.attachReferenceSpace(referenceSpace);
-    if (frame && referenceSpace && !this.slamMapper?.isMapLocked() && !this.lastMotion.fastTurningGated) {
+    if (frame && referenceSpace && !this.checkpoint.waiting && !this.slamMapper?.isMapLocked() && !this.lastMotion.fastTurningGated) {
       this.surfaceObservations.sample(frame, referenceSpace, this.mapRoot.matrixWorld);
+    }
+    if (frame && referenceSpace && this.slamMapper) {
+      this.checkpoint.save(frame, referenceSpace, this.mapRoot.matrixWorld, () => this.slamMapper?.checkpointPlanes() ?? []);
     }
 
     if (this.scanRecorder) {
@@ -801,7 +820,7 @@ export class SlamMapperScene extends xb.Script {
         this.recordingReferenceSpace = referenceSpace;
         referenceSpace.addEventListener('reset', this.onRecordingReset);
       }
-      this.scanRecorder.captureFrame(
+      if (!this.checkpoint.waiting) this.scanRecorder.captureFrame(
         xb.core.currentFrame,
         referenceSpace,
         this.buildTelemetry(camera),
@@ -820,7 +839,7 @@ export class SlamMapperScene extends xb.Script {
   private buildTelemetry(camera: THREE.Camera): SlamTelemetry {
     const session = xb.core.renderer.xr?.getSession?.() as (XRSession & { enabledFeatures?: readonly string[] }) | null | undefined;
     const features = session?.enabledFeatures;
-    const featureStatus = this.mode !== 'webxr' ? '시뮬레이터' : features
+    const featureStatus = this.checkpoint.waiting ? '이전 지도 앵커 찾는 중' : this.mode !== 'webxr' ? '시뮬레이터' : features
       ? [['plane-detection', '평면'], ['mesh-detection', '메시'], ['depth-sensing', '깊이'], ['hit-test', '히트 테스트']]
         .filter(([feature]) => features.includes(feature)).map(([, label]) => label).join(' · ') || '관측 기능 미허용'
       : '기능 허용 정보 미제공';
@@ -878,6 +897,7 @@ export class SlamMapperScene extends xb.Script {
         featureStatus,
         ...(this.slamMapper?.getObservationCounts() ?? { meshCount: 0, retainedPlanes: 0 }),
         surfacePoints: this.surfaceObservations.count,
+        depthTriangles: this.surfaceObservations.triangleCount,
       },
     };
   }
@@ -930,6 +950,7 @@ export class SlamMapperScene extends xb.Script {
     this.edgeExtractor?.dispose();
     this.slamMapper?.dispose();
     this.surfaceObservations.dispose();
+    this.checkpoint.stop();
     this.pathTrail?.dispose();
     this.anchorManager?.dispose();
   }

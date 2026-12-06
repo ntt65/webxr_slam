@@ -18,6 +18,7 @@ export async function compareScanRecord(replay: ScanRecordReplay, signal: AbortS
         epoch = frame.epoch;
       }
       mapper.matrix.fromArray(frame.mapTransform);
+      if (frame.checkpointPlanes) mapper.restoreCheckpointPlanes(frame.checkpointPlanes);
       mapper.setMapLocked(frame.mapLocked);
       const planes = new Set<WebXRPlaneLike>();
       poses.clear();
