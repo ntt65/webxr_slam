@@ -4,6 +4,8 @@ import { deleteScanRecord, exportScanRecord, listScanRecords, ScanRecorder } fro
 import { ScanRecordReplay } from '../src/slam/ScanRecordReplay.ts';
 import type { SlamTelemetry } from '../src/types.ts';
 
+vi.mock('xrblocks', () => ({}));
+
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const referenceSpace = {} as XRReferenceSpace;
 const telemetry = {
@@ -109,6 +111,22 @@ describe('persistent scan recordings', () => {
       expect(text).toContain(record.mode === 'webxr' ? 'first-only' : 'second-only');
       expect(text).not.toContain(record.mode === 'webxr' ? 'second-only' : 'first-only');
     }
+  });
+
+  it('runs recorded input through the current mapper and keeps a stable plane after loss', async () => {
+    const { compareScanRecord } = await import('../src/slam/ScanRecordComparison.ts');
+    const recorder = new ScanRecorder('webxr', undefined, vi.fn());
+    const { frame, plane } = observationFrame();
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    vi.advanceTimersByTime(120);
+    (frame as unknown as { detectedPlanes: Set<typeof plane> }).detectedPlanes.clear();
+    recorder.captureFrame(frame, referenceSpace, { ...telemetry, planeCount: 0, totalAreaM2: 0 }, identity);
+    await recorder.finish();
+    const [record] = await listScanRecords();
+    const replay = new ScanRecordReplay(await (await exportScanRecord(record.id)).text());
+    const results = await compareScanRecord(replay, new AbortController().signal);
+    expect(results).toEqual([{ planeCount: 1, areaM2: 1 }, { planeCount: 1, areaM2: 1 }]);
+    expect(replay.snapshotAt(120).telemetry.planeCount).toBe(0);
   });
 
   it('retains committed entries when a later frame fails', async () => {

@@ -10,6 +10,7 @@ import { PathTrailVisualizer } from './slam/PathTrailVisualizer.ts';
 import { PlaneIntersectionEdgeExtractor } from './slam/PlaneIntersectionEdgeExtractor.ts';
 import { ProgressiveSlamMapper } from './slam/ProgressiveSlamMapper.ts';
 import { ScanRecorder } from './slam/ScanRecorder.ts';
+import { SurfaceObservationMapper } from './slam/SurfaceObservationMapper.ts';
 import type {
   AppScreenState,
   MinimapOrientationMode,
@@ -41,6 +42,7 @@ const _fallbackCamPos = new THREE.Vector3();
  */
 export class SlamMapperScene extends xb.Script {
   private mapRoot = new THREE.Group();
+  private readonly surfaceObservations = new SurfaceObservationMapper();
   private slamMapper?: ProgressiveSlamMapper;
   private edgeExtractor?: PlaneIntersectionEdgeExtractor;
   private pathTrail?: PathTrailVisualizer;
@@ -116,6 +118,7 @@ export class SlamMapperScene extends xb.Script {
     // 1. Unified MapRoot Group (shifts rigidly during drift relocalization)
     this.mapRoot.name = 'SlamMapRoot';
     this.add(this.mapRoot);
+    this.mapRoot.add(this.surfaceObservations);
 
     // 2. 5-Layer Drift Relocalizer & Origin Anchor Controller
     this.driftRelocalizer = new DriftRelocalizer(this.mapRoot, (info) => {
@@ -288,7 +291,11 @@ export class SlamMapperScene extends xb.Script {
       | (XRSessionInit & { domOverlay?: { root: Element } })
       | undefined;
     if (sessionOptions && overlayRoot) {
-      const deduped = Array.from(new Set(sessionOptions.optionalFeatures ?? []));
+      const deduped = Array.from(new Set([...(sessionOptions.optionalFeatures ?? []), 'depth-sensing']));
+      sessionOptions.depthSensing ??= {
+        usagePreference: ['cpu-optimized'],
+        dataFormatPreference: ['luminance-alpha', 'float32'],
+      };
       if (!deduped.includes('dom-overlay')) deduped.push('dom-overlay');
       sessionOptions.optionalFeatures = deduped;
       sessionOptions.domOverlay = { root: overlayRoot };
@@ -329,6 +336,7 @@ export class SlamMapperScene extends xb.Script {
     this.pendingCardPlacementFrames = domOverlayActive ? 0 : 8;
 
     this.slamMapper?.resetMap();
+    this.surfaceObservations.reset();
     this.edgeExtractor?.reset();
     if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
     this.pathTrail?.reset();
@@ -336,6 +344,7 @@ export class SlamMapperScene extends xb.Script {
     this.driftRelocalizer?.reset();
 
     if (session) {
+      void this.surfaceObservations.attachSession(session);
       void this.slamMapper?.attachXRSession(session);
       this.driftRelocalizer?.attachReferenceSpace(xb.core.renderer.xr?.getReferenceSpace?.());
     }
@@ -389,6 +398,7 @@ export class SlamMapperScene extends xb.Script {
     this.homeOverlay?.setBusy(false);
     this.mode = 'idle';
     this.slamMapper?.detachXRSession();
+    this.surfaceObservations.detach();
     this.driftRelocalizer?.detachReferenceSpace();
     this.spatialCard?.setVisible(false);
     this.settingsOverlay?.close();
@@ -604,6 +614,7 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private handleResetMap(refreshHome: boolean) {
+    this.surfaceObservations.reset();
     this.scanRecorder?.recordEvent('map-reset');
     this.slamMapper?.resetMap();
     this.edgeExtractor?.reset();
@@ -777,9 +788,14 @@ export class SlamMapperScene extends xb.Script {
 
     // 5. Animate Anchor Pins & Distance Labels
     this.anchorManager?.updateAnchors(dt, camera);
+    const frame = xb.core.currentFrame;
+    const referenceSpace = xb.core.renderer.xr.getReferenceSpace?.() ?? null;
+    if (this.mode === 'webxr' && referenceSpace) this.driftRelocalizer?.attachReferenceSpace(referenceSpace);
+    if (frame && referenceSpace && !this.slamMapper?.isMapLocked() && !this.lastMotion.fastTurningGated) {
+      this.surfaceObservations.sample(frame, referenceSpace, this.mapRoot.matrixWorld);
+    }
 
     if (this.scanRecorder) {
-      const referenceSpace = xb.core.renderer.xr.getReferenceSpace?.() ?? null;
       if (referenceSpace && referenceSpace !== this.recordingReferenceSpace) {
         this.recordingReferenceSpace?.removeEventListener('reset', this.onRecordingReset);
         this.recordingReferenceSpace = referenceSpace;
@@ -802,6 +818,12 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private buildTelemetry(camera: THREE.Camera): SlamTelemetry {
+    const session = xb.core.renderer.xr?.getSession?.() as (XRSession & { enabledFeatures?: readonly string[] }) | null | undefined;
+    const features = session?.enabledFeatures;
+    const featureStatus = this.mode !== 'webxr' ? '시뮬레이터' : features
+      ? [['plane-detection', '평면'], ['mesh-detection', '메시'], ['depth-sensing', '깊이'], ['hit-test', '히트 테스트']]
+        .filter(([feature]) => features.includes(feature)).map(([, label]) => label).join(' · ') || '관측 기능 미허용'
+      : '기능 허용 정보 미제공';
     const stats = this.slamMapper?.getAggregateStats() ?? {
       planeCount: 0,
       lockedPlaneCount: 0,
@@ -852,6 +874,11 @@ export class SlamMapperScene extends xb.Script {
       lastDriftErrorM: reloc.lastErrorMeters,
       lastDriftErrorDeg: reloc.lastErrorDeg,
       webxrSupported: this.webxrSupported,
+      scanDiagnostics: {
+        featureStatus,
+        ...(this.slamMapper?.getObservationCounts() ?? { meshCount: 0, retainedPlanes: 0 }),
+        surfacePoints: this.surfaceObservations.count,
+      },
     };
   }
 
@@ -865,6 +892,7 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail.getTrailPoints(),
       this.anchorManager.getAnchorSnapshots(camera),
       this.edgeExtractor?.getEdgeSegments2D(),
+      [...this.slamMapper.getMeshMapPoints(), ...this.surfaceObservations.mapPoints()],
     );
   }
 
@@ -877,6 +905,7 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail.getTrailPoints(),
       this.anchorManager.getAnchorSnapshots(camera),
       this.edgeExtractor?.getEdgeSegments2D(),
+      [...this.slamMapper.getMeshMapPoints(), ...this.surfaceObservations.mapPoints()],
     );
   }
 
@@ -900,6 +929,7 @@ export class SlamMapperScene extends xb.Script {
     this.driftRelocalizer?.dispose();
     this.edgeExtractor?.dispose();
     this.slamMapper?.dispose();
+    this.surfaceObservations.dispose();
     this.pathTrail?.dispose();
     this.anchorManager?.dispose();
   }

@@ -417,6 +417,7 @@ export class ScanRecorder {
           fastTurningGated: telemetry.fastTurningGated,
           edgeCount: telemetry.edgeSegmentCount,
           anchorCount: telemetry.anchorCount,
+          scanDiagnostics: telemetry.scanDiagnostics,
         },
       })) {
         this.summary.frameCount++;

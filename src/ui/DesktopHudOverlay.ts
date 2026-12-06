@@ -48,6 +48,8 @@ export class DesktopHudOverlay {
   private readonly minimapCanvas: HTMLCanvasElement;
   private readonly minimapCtx: CanvasRenderingContext2D;
   private minimapExpanded = false;
+  private mapHalfExtent = 5;
+  private overview = false;
 
   private readonly toastEl: HTMLDivElement;
   private toastTimeout: number | null = null;
@@ -60,6 +62,7 @@ export class DesktopHudOverlay {
   private readonly mapLockBtn: HTMLButtonElement;
   private isCollapsed = false;
   private readonly recordingStatus = document.createElement('div');
+  private readonly scanDiagnostics = document.createElement('div');
 
   constructor(
     initialOpacity: number,
@@ -188,7 +191,17 @@ export class DesktopHudOverlay {
       e.stopPropagation();
       callbacks.onToggleMinimapMode();
     });
-    mmHeader.append(mmTitle, this.minimapModeBtn);
+    const range = document.createElement('select');
+    range.className = 'slam-minimap-mode-btn';
+    range.setAttribute('aria-label', '지도 표시 범위');
+    for (const meters of [3, 5, 10, 20]) range.add(new Option(`반경 ${meters}m`, String(meters)));
+    range.add(new Option('전체 지도', 'overview'));
+    range.value = '5';
+    range.addEventListener('change', () => {
+      this.overview = range.value === 'overview';
+      if (!this.overview) this.mapHalfExtent = Number(range.value);
+    });
+    mmHeader.append(mmTitle, this.minimapModeBtn, range);
 
     this.minimapCanvas = document.createElement('canvas');
     this.minimapCanvas.width = 320;
@@ -285,6 +298,7 @@ export class DesktopHudOverlay {
     const resetBtn = this.makeButton('초기화', 'slam-btn', () => callbacks.onResetMap());
     const markProblemBtn = this.makeButton('문제 표시', 'slam-btn', () => callbacks.onMarkScanProblem());
     this.recordingStatus.className = 'slam-help-line';
+    this.scanDiagnostics.className = 'slam-help-line';
     this.recordingStatus.setAttribute('role', 'status');
     const finishBtn = this.makeButton('스캔 종료', 'slam-btn is-danger', () =>
       callbacks.onFinishSession(),
@@ -306,6 +320,7 @@ export class DesktopHudOverlay {
       finishBtn,
       markProblemBtn,
       this.recordingStatus,
+      this.scanDiagnostics,
       helpLine,
     );
 
@@ -379,6 +394,7 @@ export class DesktopHudOverlay {
     trail: readonly THREE.Vector3[],
     anchors: AnchorPinSnapshot[],
     edges?: readonly EdgeSegment2D[],
+    observations?: readonly THREE.Vector3[],
   ) {
     const swatchCls =
       t.trackingState === 'Locked'
@@ -389,7 +405,11 @@ export class DesktopHudOverlay {
             ? 'tracking'
             : 'searching';
     this.statusSwatch.className = `slam-status-swatch ${swatchCls}`;
-    this.statusLabel.textContent = t.fastTurningGated ? '회전 보류' : t.trackingState;
+    this.statusLabel.textContent = t.mapLocked ? '지도 잠금' : t.trackingState;
+    const diagnostics = t.scanDiagnostics;
+    if (diagnostics) {
+      this.scanDiagnostics.textContent = `${diagnostics.featureStatus} · 메시 ${diagnostics.meshCount} · 보존 평면 ${diagnostics.retainedPlanes} · 관측점 ${diagnostics.surfacePoints}`;
+    }
 
     this.planesValue.textContent = String(t.planeCount);
     this.edgesValue.textContent = String(t.edgeSegmentCount);
@@ -421,11 +441,13 @@ export class DesktopHudOverlay {
       anchors,
       {
         mode: t.minimapMode,
-        autoFit: false,
-        showFovCone: true,
+        autoFit: this.overview,
+        worldHalfExtent: this.mapHalfExtent,
+        showFovCone: false,
         showAnchorNumbers: this.minimapExpanded,
       },
       edges,
+      observations,
     );
   }
 

@@ -6,6 +6,7 @@ const MAX_ENTRIES = 100_000;
 
 interface ReplayPlane {
   id: number;
+  revision: number;
   pose: number[] | null;
   polygon: number[][];
   orientation: string | null;
@@ -29,6 +30,8 @@ interface ReplayFrame {
   mappedPlaneCount: number;
   mappedAreaM2: number;
   pathDistanceM: number;
+  mapLocked: boolean;
+  planeApiAvailable: boolean;
 }
 
 export interface ReplaySnapshot {
@@ -162,7 +165,8 @@ export class ScanRecordReplay {
           const id = integer(plane.id);
           if (planeIds.has(id)) throw new Error('프레임에 중복된 평면 ID가 있습니다.');
           planeIds.add(id);
-          const key = `${id}:${integer(plane.revision)}`;
+          const revision = integer(plane.revision);
+          const key = `${id}:${revision}`;
           if (plane.polygon !== undefined) {
             if (planeGeometry.has(key)) throw new Error('중복된 평면 지오메트리 버전입니다.');
             planeGeometry.set(key, array(plane.polygon, 50_000).map(point => numbers(point, 3)));
@@ -171,6 +175,7 @@ export class ScanRecordReplay {
           if (!polygon) throw new Error('참조한 평면 지오메트리 버전이 없습니다.');
           return {
             id,
+            revision,
             polygon,
             pose: plane.pose === null ? null : transform(plane.pose),
             orientation: optionalText(plane.orientation),
@@ -209,6 +214,8 @@ export class ScanRecordReplay {
           mappedPlaneCount: integer(mapped.planeCount),
           mappedAreaM2: number(mapped.areaM2, 0),
           pathDistanceM: number(mapped.pathDistanceM, 0),
+          mapLocked: mapped.mapLocked === true,
+          planeApiAvailable: raw.planeApiAvailable === true,
         });
       }
     }

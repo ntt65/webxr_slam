@@ -19,6 +19,9 @@ export class ScanRecordPanel {
   private readonly markers = document.createElement('select');
   private readonly replayTitle = document.createElement('h3');
   private readonly play = this.button('재생', async () => this.togglePlayback());
+  private readonly comparison = document.createElement('p');
+  private comparisonRun?: AbortController;
+  private comparisonResults?: Array<{ planeCount: number; areaM2: number }>;
   private replay?: ScanRecordReplay;
   private elapsedMs = 0;
   private renderedFrame = -1;
@@ -75,7 +78,9 @@ export class ScanRecordPanel {
     transport.className = 'slam-record-actions slam-record-transport';
     transport.append(this.play, this.timeline, this.clock);
     const close = this.button('재생 닫기', async () => this.closeReplay());
-    this.replayPanel.append(this.replayTitle, this.canvas, transport, this.metrics, this.markers, close);
+    const compare = this.button('현재 코드로 평면 비교', () => this.compare());
+    this.comparison.setAttribute('role', 'status');
+    this.replayPanel.append(this.replayTitle, this.canvas, transport, this.metrics, this.markers, compare, this.comparison, close);
     this.element.append(title, this.message, this.replayPanel, this.list);
   }
 
@@ -89,6 +94,9 @@ export class ScanRecordPanel {
       const text = await blob.text();
       if (this.disposed || generation !== this.loadGeneration) return;
       const replay = new ScanRecordReplay(text);
+      this.comparisonRun?.abort();
+      this.comparisonResults = undefined;
+      this.comparison.textContent = '';
       this.replay = replay;
       this.renderedFrame = -1;
       this.replayTitle.textContent = `${new Date(replay.startedAt).toLocaleString()} 스캔 재생`;
@@ -123,6 +131,34 @@ export class ScanRecordPanel {
         { mode: 'north-up', autoFit: true, showFovCone: false }, meshEdges);
     }
     this.metrics.textContent = `관측 평면 ${rawPlaneCount}개 (${rawAreaM2.toFixed(2)}㎡) · 앱 반영 ${telemetry.planeCount}개 (${telemetry.totalAreaM2.toFixed(2)}㎡) · 포즈 없음 ${unposedPlaneCount}개 · 메시 ${meshCount}개${sampledMeshes ? ' (일부 표시)' : ''}`;
+    this.showComparison();
+  }
+
+  private async compare() {
+    const replay = this.replay;
+    if (!replay) return;
+    if (!replay.frames.some(frame => frame.planeApiAvailable)) {
+      this.comparison.textContent = '이 기록에는 평면 감지 입력이 없습니다.';
+      return;
+    }
+    this.comparisonRun?.abort();
+    const run = new AbortController();
+    this.comparisonRun = run;
+    this.comparison.textContent = '저장된 평면 입력을 처리하는 중입니다.';
+    try {
+      const { compareScanRecord } = await import('../slam/ScanRecordComparison.ts');
+      const results = await compareScanRecord(replay, run.signal);
+      if (run.signal.aborted) return;
+      this.comparisonResults = results;
+      this.showComparison();
+    } catch (error) {
+      if (!run.signal.aborted) this.comparison.textContent = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  private showComparison() {
+    const result = this.comparisonResults?.[this.renderedFrame];
+    if (result) this.comparison.textContent = `현재 코드 · 평면 ${result.planeCount}개 (${result.areaM2.toFixed(2)}㎡)`;
   }
 
   private togglePlayback() {
@@ -153,6 +189,8 @@ export class ScanRecordPanel {
     this.loadGeneration++;
     this.pause();
     this.replay = undefined;
+    this.comparisonRun?.abort();
+    this.comparisonResults = undefined;
     this.replayPanel.hidden = true;
   }
 

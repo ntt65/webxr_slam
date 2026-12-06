@@ -97,7 +97,13 @@ export class DriftRelocalizer {
   private originInitialAnchorYaw = 0;
   private originXbAnchorId: string | null = null;
   private boundRefSpace: XRReferenceSpace | null = null;
-  private refSpaceResetHandler: (() => void) | null = null;
+  private refSpaceResetHandler: ((event: XRReferenceSpaceEvent) => void) | null = null;
+  private readonly referenceBasis = new THREE.Matrix4();
+  private readonly inverseReferenceBasis = new THREE.Matrix4();
+  private readonly correctionMatrix = new THREE.Matrix4();
+  private readonly correctionRotation = new THREE.Quaternion();
+  private readonly unitScale = new THREE.Vector3(1, 1, 1);
+  private readonly worldUp = new THREE.Vector3(0, 1, 0);
 
   // Smooth rigid-body correction applied to MapRoot
   private readonly targetCorrectionPos = new THREE.Vector3();
@@ -152,21 +158,38 @@ export class DriftRelocalizer {
 
   /** Subscribe to WebXR reference space reset events to catch platform relocalizations */
   attachReferenceSpace(refSpace: XRReferenceSpace | null | undefined) {
+    if (this.boundRefSpace === refSpace) return;
     this.detachReferenceSpace();
     if (!refSpace) return;
     this.boundRefSpace = refSpace;
-    this.refSpaceResetHandler = () => {
+    this.refSpaceResetHandler = (event) => {
+      this.hasPrevPose = false;
+      if (!event.transform) return;
+      const delta = new THREE.Matrix4().fromArray(event.transform.matrix);
+      this.referenceBasis.premultiply(delta.clone().invert());
+      this.inverseReferenceBasis.copy(this.referenceBasis).invert();
+      this.applyMapTransform();
       this.relocalizationCount++;
       this.relocalizedBadgeUntil = this.elapsedSec + 3.0;
+      this.lastErrorMeters = new THREE.Vector3().setFromMatrixPosition(delta).length();
+      this.lastErrorDeg = THREE.MathUtils.radToDeg(new THREE.Quaternion().setFromRotationMatrix(delta).angleTo(new THREE.Quaternion()));
       this.onRelocalized?.({
         count: this.relocalizationCount,
-        lastErrorMeters: 0.02,
-        lastErrorDeg: 0.5,
+        lastErrorMeters: this.lastErrorMeters,
+        lastErrorDeg: this.lastErrorDeg,
         lastTimestamp: this.elapsedSec,
         reason: 'origin-anchor',
       });
     };
     refSpace.addEventListener('reset', this.refSpaceResetHandler);
+  }
+
+  private applyMapTransform() {
+    this.correctionRotation.setFromAxisAngle(this.worldUp, this.currentCorrectionYaw);
+    this.correctionMatrix.compose(this.currentCorrectionPos, this.correctionRotation, this.unitScale)
+      .premultiply(this.referenceBasis)
+      .decompose(this.mapRoot.position, this.mapRoot.quaternion, this.mapRoot.scale);
+    this.mapRoot.updateMatrixWorld(true);
   }
 
   detachReferenceSpace() {
@@ -284,15 +307,16 @@ export class DriftRelocalizer {
     );
     this.currentCorrectionYaw += yawDiff * (1 - Math.exp(-6.0 * safeDt));
 
-    this.mapRoot.position.copy(this.currentCorrectionPos);
-    this.mapRoot.rotation.y = this.currentCorrectionYaw;
-    this.mapRoot.updateMatrixWorld(true);
+    this.applyMapTransform();
 
     // Compute camera position expressed inside the corrected MapRoot coordinate frame
     _invMapMat.copy(this.mapRoot.matrixWorld).invert();
     _mapPos.copy(_currPos).applyMatrix4(_invMapMat);
 
-    const forwardXZ = extractHorizontalForwardXZ(camera, this.currentCorrectionYaw);
+    const heading = extractHorizontalForwardXZ(camera);
+    _fwd.set(heading.x, 0, heading.z).transformDirection(_invMapMat);
+    const forwardLength = Math.hypot(_fwd.x, _fwd.z) || 1;
+    const forwardXZ = { x: _fwd.x / forwardLength, z: _fwd.z / forwardLength };
 
     return {
       angularSpeedDegPerSec: this.smoothedAngularDegPerSec,
@@ -318,9 +342,9 @@ export class DriftRelocalizer {
 
       const p = pose.transform.position;
       const o = pose.transform.orientation;
-      _anchorPos.set(p.x, p.y, p.z);
+      _anchorPos.set(p.x, p.y, p.z).applyMatrix4(this.inverseReferenceBasis);
       _anchorQuat.set(o.x, o.y, o.z, o.w);
-      _anchorFwd.set(0, 0, -1).applyQuaternion(_anchorQuat);
+      _anchorFwd.set(0, 0, -1).applyQuaternion(_anchorQuat).transformDirection(this.inverseReferenceBasis);
       const liveYaw = Math.atan2(-_anchorFwd.x, -_anchorFwd.z);
 
       const dx = _anchorPos.x - this.originInitialAnchorPos.x;
@@ -419,9 +443,7 @@ export class DriftRelocalizer {
       this.targetCorrectionYaw = 0;
       this.currentCorrectionPos.set(0, 0, 0);
       this.currentCorrectionYaw = 0;
-      this.mapRoot.position.set(0, 0, 0);
-      this.mapRoot.rotation.y = 0;
-      this.mapRoot.updateMatrixWorld(true);
+      this.applyMapTransform();
     }
 
     camera.getWorldPosition(this.prevPos);
@@ -477,8 +499,9 @@ export class DriftRelocalizer {
     this.currentCorrectionPos.set(0, 0, 0);
     this.targetCorrectionYaw = 0;
     this.currentCorrectionYaw = 0;
-    this.mapRoot.position.set(0, 0, 0);
-    this.mapRoot.rotation.y = 0;
+    this.referenceBasis.identity();
+    this.inverseReferenceBasis.identity();
+    this.applyMapTransform();
     this.relocalizationCount = 0;
     this.lastErrorMeters = 0;
     this.lastErrorDeg = 0;

@@ -323,10 +323,11 @@ export class MainHomeOverlay {
     trail: readonly THREE.Vector3[],
     anchors: AnchorPinSnapshot[],
     edges?: readonly EdgeSegment2D[],
+    observations?: readonly THREE.Vector3[],
   ) {
     const isFinished = t.screenState === 'finished';
     const hasMapData =
-      planes.length > 0 || trail.length > 1 || anchors.length > 0 || (edges?.length ?? 0) > 0;
+      planes.length > 0 || trail.length > 1 || anchors.length > 0 || (edges?.length ?? 0) > 0 || (observations?.length ?? 0) > 0;
 
     this.finishBanner.classList.toggle('is-hidden', !isFinished);
 
@@ -388,6 +389,7 @@ export class MainHomeOverlay {
         showAnchorNumbers: true,
       },
       edges,
+      observations,
     );
 
     // Anchor summary rows

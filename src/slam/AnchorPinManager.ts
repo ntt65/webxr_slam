@@ -253,6 +253,7 @@ export class AnchorPinManager extends THREE.Group {
   updateAnchors(dt: number, camera: THREE.Camera) {
     this.elapsed += dt;
     camera.getWorldPosition(_camPos);
+    this.worldToLocal(_camPos);
 
     for (let i = 0; i < this.anchors.length; i++) {
       const a = this.anchors[i];
@@ -273,6 +274,7 @@ export class AnchorPinManager extends THREE.Group {
 
   getAnchorSnapshots(camera: THREE.Camera): AnchorPinSnapshot[] {
     camera.getWorldPosition(_camPos);
+    this.worldToLocal(_camPos);
     return this.anchors.map((a) => ({
       id: a.id,
       index: a.index,

@@ -6,7 +6,11 @@ function bindDomOverlayToInit(
   overlayRoot: Element | null,
 ) {
   if (!sessionOptions || !overlayRoot) return;
-  const deduped = Array.from(new Set(sessionOptions.optionalFeatures ?? []));
+  const deduped = Array.from(new Set([...(sessionOptions.optionalFeatures ?? []), 'depth-sensing']));
+  sessionOptions.depthSensing ??= {
+    usagePreference: ['cpu-optimized'],
+    dataFormatPreference: ['luminance-alpha', 'float32'],
+  };
   if (!deduped.includes('dom-overlay')) {
     deduped.push('dom-overlay');
   }
