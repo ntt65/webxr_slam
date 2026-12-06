@@ -1,0 +1,842 @@
+import * as THREE from 'three';
+import * as xb from 'xrblocks';
+import { AnchorPinManager } from './slam/AnchorPinManager.ts';
+import {
+  DriftRelocalizer,
+  extractHorizontalForwardXZ,
+  type MotionGateSnapshot,
+} from './slam/DriftRelocalizer.ts';
+import { PathTrailVisualizer } from './slam/PathTrailVisualizer.ts';
+import { PlaneIntersectionEdgeExtractor } from './slam/PlaneIntersectionEdgeExtractor.ts';
+import { ProgressiveSlamMapper } from './slam/ProgressiveSlamMapper.ts';
+import type {
+  AppScreenState,
+  MinimapOrientationMode,
+  SlamRunMode,
+  SlamTelemetry,
+} from './types.ts';
+import { DesktopHudOverlay } from './ui/DesktopHudOverlay.ts';
+import { MainHomeOverlay } from './ui/MainHomeOverlay.ts';
+import { SettingsOverlay } from './ui/SettingsOverlay.ts';
+import { SpatialControlCard } from './ui/SpatialControlCard.ts';
+
+const INITIAL_GRID_OPACITY = 0.72;
+const INITIAL_MINIMAP_MODE: MinimapOrientationMode = 'heading-up';
+
+const _rayOrigin = new THREE.Vector3();
+const _rayDir = new THREE.Vector3();
+const _mat4 = new THREE.Matrix4();
+const _fallbackCamPos = new THREE.Vector3();
+
+/**
+ * Pure WebXR AR Spatial SLAM Mapper Scene:
+ * - Always opens on the Main (`home`) screen.
+ * - Clean deterministic transitions across Main (`home`), Settings (`SettingsOverlay`),
+ *   Live AR Scan (`scanning`), and Summary (`finished`).
+ * - Settings can be opened from BOTH Main and inside live AR Scan without ending
+ *   the camera session.
+ * - Guarantees the `← 메인` button, `⚙ 설정` button, and top-right 2D minimap stay
+ *   visible throughout scanning with zero session-teardown race conditions.
+ */
+export class SlamMapperScene extends xb.Script {
+  private mapRoot = new THREE.Group();
+  private slamMapper?: ProgressiveSlamMapper;
+  private edgeExtractor?: PlaneIntersectionEdgeExtractor;
+  private pathTrail?: PathTrailVisualizer;
+  private anchorManager?: AnchorPinManager;
+  private driftRelocalizer?: DriftRelocalizer;
+
+  private spatialCard?: SpatialControlCard;
+  private hudOverlay?: DesktopHudOverlay;
+  private homeOverlay?: MainHomeOverlay;
+  private settingsOverlay?: SettingsOverlay;
+
+  private screenState: AppScreenState = 'home';
+  private mode: SlamRunMode = 'idle';
+  private minimapMode: MinimapOrientationMode = INITIAL_MINIMAP_MODE;
+  private webxrSupported = false;
+  private hudThrottleAccum = 0;
+  private pendingCardPlacementFrames = 0;
+  private endingSessionPromise: Promise<void> | null = null;
+  private isLaunchingSession = false;
+
+  private lastMotion: MotionGateSnapshot = {
+    angularSpeedDegPerSec: 0,
+    linearSpeedMps: 0,
+    fastTurningGated: false,
+    hasMeaningfulMotion: false,
+    forwardXZ: { x: 0, z: -1 },
+    mapSpaceCameraPos: new THREE.Vector3(0, 0, 0),
+  };
+
+  private onContextLost?: (e: Event) => void;
+  private onContextRestored?: () => void;
+  private readonly onViewportResize = () => this.handleViewportChange();
+
+  async init() {
+    const renderer = xb.core.renderer;
+    const scene = xb.core.scene;
+
+    if (renderer instanceof THREE.WebGLRenderer) {
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.05;
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+      this.onContextLost = (e: Event) => {
+        e.preventDefault();
+        this.hudOverlay?.showToast('WebGL 컨텍스트가 일시 중단되었습니다. 복구를 기다리는 중...');
+      };
+      this.onContextRestored = () => {
+        this.hudOverlay?.showToast('WebGL 컨텍스트가 복구되었습니다.');
+      };
+      renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
+      renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestored);
+    }
+
+    // Keep transparent background so live AR camera passthrough is NEVER blocked
+    scene.background = null;
+    scene.fog = null;
+
+    const hemi = new THREE.HemisphereLight(0xe2e8f0, 0x334155, 1.8);
+    this.add(hemi);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
+    keyLight.position.set(1.5, 4.0, 2.0);
+    this.add(keyLight);
+
+    // 1. Unified MapRoot Group (shifts rigidly during drift relocalization)
+    this.mapRoot.name = 'SlamMapRoot';
+    this.add(this.mapRoot);
+
+    // 2. 5-Layer Drift Relocalizer & Origin Anchor Controller
+    this.driftRelocalizer = new DriftRelocalizer(this.mapRoot, (info) => {
+      if (this.screenState !== 'scanning') return;
+      const reasonText =
+        info.reason === 'manual'
+          ? '수동 위치·방향 재보정 완료'
+          : info.reason === 'origin-anchor'
+            ? '원점 앵커 기준 공간 드리프트 보정'
+            : '기존 탐색 구역 재인식 · 루프 클로저 보정';
+      this.hudOverlay?.showToast(
+        `${reasonText} (오차 ${info.lastErrorMeters.toFixed(2)}m · ${info.lastErrorDeg.toFixed(1)}°)`,
+      );
+    });
+
+    // 3. Pure WebXR SLAM Plane & Mesh Mapper (1:1 XRPlane Map + lastChangedTime gating)
+    this.slamMapper = new ProgressiveSlamMapper({
+      onFirstStableHit: (mapPoint) => {
+        const dist = this.pathTrail?.getTotalDistance() ?? 0;
+        void this.driftRelocalizer?.ensureOriginAnchor(mapPoint, xb.core.camera, dist);
+      },
+      onPlaneLocked: (id, center, normal) => {
+        const dist = this.pathTrail?.getTotalDistance() ?? 0;
+        this.driftRelocalizer?.registerLandmark(id, center, normal, dist);
+      },
+    });
+    this.slamMapper.setGridOpacity(INITIAL_GRID_OPACITY);
+    this.mapRoot.add(this.slamMapper);
+
+    // 4. Exact Plane-to-Plane Intersection Edge Extractor (runs ONLY on plane topology change)
+    this.edgeExtractor = new PlaneIntersectionEdgeExtractor();
+    this.mapRoot.add(this.edgeExtractor);
+
+    // 5. 6DoF Camera Path Trail Visualizer (MapRoot space)
+    this.pathTrail = new PathTrailVisualizer();
+    this.mapRoot.add(this.pathTrail);
+
+    // 6. Composite Spatial Anchor Pin Manager (MapRoot space)
+    this.anchorManager = new AnchorPinManager();
+    this.mapRoot.add(this.anchorManager);
+
+    // 7. XR Blocks 3D Spatial Control Card (fallback for headsets without dom-overlay)
+    this.spatialCard = new SpatialControlCard(INITIAL_GRID_OPACITY, {
+      onGridOpacityChange: (val) => this.handleGridOpacityChange(val, 'spatial'),
+      onToggleMapLock: () => this.handleToggleMapLock(),
+      onRecalibratePose: () => this.handleRecalibratePose(),
+      onResetMap: () => this.handleResetMap(false),
+      onClearAnchors: () => this.handleClearAnchors(),
+      onReturnHome: () => this.handleReturnHome(),
+    });
+    this.spatialCard.setVisible(false);
+    this.add(this.spatialCard.card);
+
+    // 8. Live WebXR AR 2D DOM-Overlay HUD
+    this.hudOverlay = new DesktopHudOverlay(
+      INITIAL_GRID_OPACITY,
+      this.minimapMode,
+      {
+        onReturnHome: () => this.handleReturnHome(),
+        onOpenSettings: () => this.handleOpenSettings('scanning'),
+        onFinishSession: () => this.handleFinishSession(),
+        onToggleMinimapMode: () => this.handleToggleMinimapMode(),
+        onGridOpacityChange: (val) => this.handleGridOpacityChange(val, 'hud'),
+        onToggleEdgeDetection: () => this.handleToggleEdgeDetection(),
+        onToggleMapLock: () => this.handleToggleMapLock(),
+        onRecalibratePose: () => this.handleRecalibratePose(),
+        onPinAtCrosshair: () => void this.handlePinAtCrosshair(),
+        onClearAnchors: () => this.handleClearAnchors(),
+        onResetMap: () => this.handleResetMap(false),
+      },
+    );
+
+    // 9. Main Home & Full Map Summary Overlay (Initial Screen)
+    this.homeOverlay = new MainHomeOverlay(
+      INITIAL_GRID_OPACITY,
+      this.minimapMode,
+      {
+        onGridOpacityChange: (val) => this.handleGridOpacityChange(val, 'home'),
+        onSelectMinimapMode: (mode) => this.handleSelectMinimapMode(mode),
+        onOpenSettings: () => this.handleOpenSettings('home'),
+        onBackToHome: () => this.handleBackToHomeFromFinished(),
+        onLaunchAR: () => void this.handleLaunchAR(),
+        onResetMap: () => this.handleResetMap(true),
+        onFinishSession: () => this.handleFinishSession(),
+      },
+    );
+
+    // 10. Dedicated Settings Overlay (works from Main AND inside live AR Scan)
+    this.settingsOverlay = new SettingsOverlay(
+      INITIAL_GRID_OPACITY,
+      this.minimapMode,
+      {
+        onClose: () => this.handleCloseSettings(),
+        onReturnHome: () => this.handleReturnHome(),
+        onSelectMinimapMode: (mode) => this.handleSelectMinimapMode(mode),
+        onGridOpacityChange: (val) => this.handleGridOpacityChange(val, 'settings'),
+        onToggleEdgeDetection: () => this.handleToggleEdgeDetection(),
+        onToggleMapLock: () => this.handleToggleMapLock(),
+        onResetMap: () => this.handleResetMap(this.screenState !== 'scanning'),
+      },
+    );
+
+    // Enforce initial screen state = Main ('home')
+    this.screenState = 'home';
+    this.syncOverlayVisibility();
+
+    // Detect WebXR immersive-ar support
+    await this.detectWebXRSupport();
+
+    if (xb.core.xrButton?.domElement) {
+      xb.core.xrButton.domElement.style.display = 'none';
+    }
+
+    this.ensureDomOverlayBound();
+
+    // Listen to WebXRSessionManager ready / error events so Android support status stays accurate
+    const sessionManager = xb.core.webXRSessionManager;
+    if (sessionManager) {
+      sessionManager.addEventListener(xb.WebXRSessionEventType.READY, () => {
+        this.webxrSupported = true;
+        this.ensureDomOverlayBound();
+        this.refreshHomeOverview(xb.core.camera);
+      });
+      sessionManager.addEventListener(xb.WebXRSessionEventType.SESSION_ERROR, () => {
+        this.isLaunchingSession = false;
+        this.homeOverlay?.setBusy(false);
+        this.screenState = 'home';
+        this.syncOverlayVisibility();
+        this.homeOverlay?.showNotice(
+          'WebXR AR 카메라 세션을 시작하지 못했습니다. Chrome 카메라 권한을 허용하고 HTTPS 환경인지 확인해 주세요.',
+        );
+        this.refreshHomeOverview(xb.core.camera);
+      });
+    }
+
+    window.addEventListener('resize', this.onViewportResize);
+    window.addEventListener('orientationchange', this.onViewportResize);
+    this.refreshHomeOverview(xb.core.camera);
+  }
+
+  /**
+   * Single source of truth for DOM overlay visibility across Main / Scan / Finished / Settings.
+   * Ensures Scan screen ALWAYS displays `← 메인`, `⚙ 설정`, and the top-right 2D minimap.
+   */
+  private syncOverlayVisibility() {
+    const isScanning = this.screenState === 'scanning';
+    this.homeOverlay?.setVisible(!isScanning);
+    this.hudOverlay?.setVisible(isScanning);
+  }
+
+  private async detectWebXRSupport() {
+    try {
+      if (navigator.xr && typeof navigator.xr.isSessionSupported === 'function') {
+        this.webxrSupported = await navigator.xr.isSessionSupported('immersive-ar');
+      }
+    } catch {
+      this.webxrSupported = false;
+    }
+  }
+
+  private ensureDomOverlayBound() {
+    const overlayRoot = document.getElementById('slam-dom-overlay-root');
+    const sessionOptions = xb.core.webXRSessionManager?.getSessionOptions() as
+      | (XRSessionInit & { domOverlay?: { root: Element } })
+      | undefined;
+    if (sessionOptions && overlayRoot) {
+      const deduped = Array.from(new Set(sessionOptions.optionalFeatures ?? []));
+      if (!deduped.includes('dom-overlay')) deduped.push('dom-overlay');
+      sessionOptions.optionalFeatures = deduped;
+      sessionOptions.domOverlay = { root: overlayRoot };
+    }
+  }
+
+  private handleViewportChange() {
+    if (this.screenState === 'scanning') {
+      this.pushLiveTelemetry(xb.core.camera);
+    } else {
+      this.refreshHomeOverview(xb.core.camera);
+    }
+  }
+
+  onXRSessionStarted(session?: XRSession) {
+    if (xb.core.simulatorRunning) {
+      this.onSimulatorStarted();
+      return;
+    }
+
+    this.isLaunchingSession = false;
+    this.endingSessionPromise = null;
+    this.homeOverlay?.setBusy(false);
+    this.settingsOverlay?.close();
+
+    this.mode = 'webxr';
+    this.screenState = 'scanning';
+    this.syncOverlayVisibility();
+
+    xb.core.scene.background = null;
+    xb.core.scene.fog = null;
+
+    const domOverlayActive = Boolean(
+      (session as (XRSession & { domOverlayState?: { type?: string } }) | undefined)
+        ?.domOverlayState,
+    );
+    this.spatialCard?.setVisible(!domOverlayActive);
+    this.pendingCardPlacementFrames = domOverlayActive ? 0 : 8;
+
+    this.slamMapper?.resetMap();
+    this.edgeExtractor?.reset();
+    if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
+    this.pathTrail?.reset();
+    this.anchorManager?.clearAll();
+    this.driftRelocalizer?.reset();
+
+    if (session) {
+      void this.slamMapper?.attachXRSession(session);
+      this.driftRelocalizer?.attachReferenceSpace(xb.core.renderer.xr?.getReferenceSpace?.());
+    }
+
+    // Render 2D minimap and HUD immediately on frame 0 so it never starts blank
+    this.hudThrottleAccum = 0;
+    this.pushLiveTelemetry(xb.core.camera);
+
+    this.hudOverlay?.showToast(
+      domOverlayActive
+        ? 'WebXR AR 카메라 시작 · 모서리·바닥을 비추며 천천히 이동하세요'
+        : 'WebXR AR 모드 · 3D 패널에서 메인 메뉴 및 설정을 조작할 수 있습니다',
+    );
+  }
+
+  onSimulatorStarted() {
+    this.isLaunchingSession = false;
+    this.homeOverlay?.setBusy(false);
+    this.settingsOverlay?.close();
+
+    this.mode = 'simulator';
+    this.screenState = 'scanning';
+    this.syncOverlayVisibility();
+
+    xb.core.scene.background = null;
+    xb.core.scene.fog = null;
+
+    this.spatialCard?.setVisible(true);
+    this.slamMapper?.resetMap();
+    this.edgeExtractor?.reset();
+    if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
+    this.pathTrail?.reset();
+    this.driftRelocalizer?.reset();
+
+    this.hudThrottleAccum = 0;
+    this.pushLiveTelemetry(xb.core.camera);
+    this.hudOverlay?.showToast('XR 시뮬레이터 미리보기 모드');
+  }
+
+  onXRSessionEnded() {
+    // Guard against stale end events if a fresh XR session is already presenting
+    if (xb.core.renderer.xr?.getSession?.()) {
+      return;
+    }
+
+    this.isLaunchingSession = false;
+    this.endingSessionPromise = null;
+    this.homeOverlay?.setBusy(false);
+    this.mode = 'idle';
+    this.slamMapper?.detachXRSession();
+    this.driftRelocalizer?.detachReferenceSpace();
+    this.spatialCard?.setVisible(false);
+    this.settingsOverlay?.close();
+
+    // Always return cleanly to Main / Summary with the scanned 2D map preserved
+    if (this.screenState !== 'finished') {
+      this.screenState = 'home';
+    }
+    this.syncOverlayVisibility();
+    this.refreshHomeOverview(xb.core.camera);
+  }
+
+  onSelectEnd(event: xb.SelectEvent) {
+    if (this.screenState !== 'scanning' || this.settingsOverlay?.isOpen()) return;
+
+    const target = event?.target ?? event?.surface;
+    if (
+      target &&
+      this.spatialCard &&
+      xb.objectIsDescendantOf(target, this.spatialCard.card)
+    ) {
+      return;
+    }
+
+    const controller = event?.source?.controller;
+    if (controller && this.slamMapper) {
+      _mat4.identity().extractRotation(controller.matrixWorld);
+      _rayOrigin.setFromMatrixPosition(controller.matrixWorld);
+      _rayDir.set(0, 0, -1).applyMatrix4(_mat4).normalize();
+
+      const hit = this.slamMapper.raycastMappedFromRay(_rayOrigin, _rayDir);
+      if (hit) {
+        void this.dropAnchorAtHit(hit);
+        return;
+      }
+    }
+
+    const centerHit = this.slamMapper?.getCurrentHoverHit();
+    if (centerHit) {
+      void this.dropAnchorAtHit(centerHit);
+    }
+  }
+
+  private handleOpenSettings(from: 'home' | 'scanning') {
+    const telemetry = this.buildTelemetry(xb.core.camera);
+    this.settingsOverlay?.open(from, telemetry);
+  }
+
+  private handleCloseSettings() {
+    const returnTo = this.settingsOverlay?.getOpenedFrom() ?? 'home';
+    this.settingsOverlay?.close();
+
+    if (returnTo === 'scanning' && (this.mode === 'webxr' || this.mode === 'simulator')) {
+      this.screenState = 'scanning';
+      this.syncOverlayVisibility();
+      this.pushLiveTelemetry(xb.core.camera);
+    } else {
+      if (this.screenState === 'scanning') {
+        this.screenState = 'home';
+      }
+      this.syncOverlayVisibility();
+      this.refreshHomeOverview(xb.core.camera);
+    }
+  }
+
+  private handleBackToHomeFromFinished() {
+    this.settingsOverlay?.close();
+    this.screenState = 'home';
+    this.syncOverlayVisibility();
+    this.refreshHomeOverview(xb.core.camera);
+  }
+
+  private handleSelectMinimapMode(mode: MinimapOrientationMode) {
+    this.minimapMode = mode;
+    const telemetry = this.buildTelemetry(xb.core.camera);
+    this.settingsOverlay?.sync(telemetry);
+    if (this.screenState === 'scanning') {
+      this.pushLiveTelemetry(xb.core.camera);
+    } else {
+      this.refreshHomeOverview(xb.core.camera);
+    }
+  }
+
+  private handleToggleMinimapMode() {
+    this.minimapMode = this.minimapMode === 'heading-up' ? 'north-up' : 'heading-up';
+    const telemetry = this.buildTelemetry(xb.core.camera);
+    this.settingsOverlay?.sync(telemetry);
+    this.pushLiveTelemetry(xb.core.camera);
+    this.hudOverlay?.showToast(
+      this.minimapMode === 'heading-up'
+        ? '2D 지도: 시선 기준 회전 (Heading-Up)'
+        : '2D 지도: 북쪽 고정 (North-Up)',
+    );
+  }
+
+  private endActiveXRSessionSafely() {
+    const activeSession = xb.core.renderer.xr?.getSession?.();
+    if (!activeSession || this.endingSessionPromise) return;
+
+    this.homeOverlay?.setBusy(true, 'AR 세션 정리 중...');
+    this.endingSessionPromise = activeSession
+      .end()
+      .catch(() => undefined)
+      .finally(() => {
+        this.endingSessionPromise = null;
+        this.isLaunchingSession = false;
+        this.homeOverlay?.setBusy(false);
+        this.refreshHomeOverview(xb.core.camera);
+      });
+  }
+
+  private handleReturnHome() {
+    this.settingsOverlay?.close();
+    this.screenState = 'home';
+    this.spatialCard?.setVisible(false);
+    this.syncOverlayVisibility();
+    this.endActiveXRSessionSafely();
+    this.refreshHomeOverview(xb.core.camera);
+  }
+
+  private handleFinishSession() {
+    this.settingsOverlay?.close();
+    this.screenState = 'finished';
+    this.spatialCard?.setVisible(false);
+    this.syncOverlayVisibility();
+    this.endActiveXRSessionSafely();
+    this.refreshHomeOverview(xb.core.camera);
+  }
+
+  private async handlePinAtCrosshair() {
+    if (!this.slamMapper || this.screenState !== 'scanning') return;
+    const hit = this.slamMapper.getCurrentHoverHit();
+    if (!hit) {
+      this.hudOverlay?.showToast('조준 위치에 인식된 평면이 없습니다. 바닥이나 벽을 먼저 스캔하세요.');
+      return;
+    }
+    await this.dropAnchorAtHit(hit);
+  }
+
+  private async dropAnchorAtHit(
+    hit: NonNullable<ReturnType<ProgressiveSlamMapper['getCurrentHoverHit']>>,
+  ) {
+    if (!this.anchorManager) return;
+    const pin = await this.anchorManager.placeAnchor(hit, xb.core.camera);
+    this.driftRelocalizer?.registerLandmark(
+      pin.id,
+      pin.position,
+      hit.normal,
+      this.pathTrail?.getTotalDistance() ?? 0,
+    );
+    const segText =
+      pin.distanceFromPrev !== null ? ` · 이전 앵커와 ${pin.distanceFromPrev.toFixed(2)}m` : '';
+    this.hudOverlay?.showToast(
+      `앵커 #${pin.index} 고정 (${pin.surfaceLabel} · 거리 ${pin.distanceFromCamera.toFixed(2)}m${segText})`,
+    );
+  }
+
+  private handleGridOpacityChange(
+    opacity: number,
+    source: 'hud' | 'spatial' | 'home' | 'settings',
+  ) {
+    this.slamMapper?.setGridOpacity(opacity);
+    if (source !== 'spatial') this.spatialCard?.syncOpacity(opacity);
+    if (source !== 'hud') this.hudOverlay?.syncOpacity(opacity);
+    if (source !== 'settings' && this.settingsOverlay?.isOpen()) {
+      this.settingsOverlay.sync(this.buildTelemetry(xb.core.camera));
+    }
+    if (source !== 'home' && this.screenState !== 'scanning') {
+      this.refreshHomeOverview(xb.core.camera);
+    }
+  }
+
+  private handleToggleMapLock() {
+    if (!this.slamMapper) return;
+    const next = !this.slamMapper.isMapLocked();
+    this.slamMapper.setMapLocked(next);
+    if (this.settingsOverlay?.isOpen()) {
+      this.settingsOverlay.sync(this.buildTelemetry(xb.core.camera));
+    }
+    this.hudOverlay?.showToast(
+      next
+        ? '스캔 잠금 ON · 기존 지도를 고정하고 위치·방향 추적만 유지합니다'
+        : '스캔 잠금 OFF · 미탐색 구역 이동 시 지도가 계속 확장됩니다',
+    );
+  }
+
+  private handleRecalibratePose() {
+    if (!this.driftRelocalizer) return;
+    this.driftRelocalizer.recalibrateNow(xb.core.camera);
+  }
+
+  private handleClearAnchors() {
+    this.anchorManager?.clearAll();
+    this.hudOverlay?.showToast('배치된 모든 공간 앵커를 삭제했습니다.');
+  }
+
+  private handleToggleEdgeDetection() {
+    if (!this.edgeExtractor) return;
+    const next = !this.edgeExtractor.isEnabled();
+    this.edgeExtractor.setEnabled(next);
+    if (this.settingsOverlay?.isOpen()) {
+      this.settingsOverlay.sync(this.buildTelemetry(xb.core.camera));
+    }
+    this.hudOverlay?.showToast(
+      next
+        ? '평면 교선 모서리 엣지(바닥·벽·계단) 표시 ON'
+        : '평면 교선 모서리 엣지 표시 OFF',
+    );
+  }
+
+  private handleResetMap(refreshHome: boolean) {
+    this.slamMapper?.resetMap();
+    this.edgeExtractor?.reset();
+    if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
+    this.pathTrail?.reset();
+    this.anchorManager?.clearAll();
+    this.driftRelocalizer?.reset();
+    if (refreshHome || this.screenState !== 'scanning') {
+      this.refreshHomeOverview(xb.core.camera);
+    } else {
+      this.pushLiveTelemetry(xb.core.camera);
+      this.hudOverlay?.showToast('공간 지도를 초기화했습니다. 이동하며 새로 스캔하세요.');
+    }
+  }
+
+  /**
+   * Launches real WebXR AR synchronously inside the user's tap gesture on Android
+   * (no `await` before requestSession so Chrome never rejects with SecurityError).
+   * Never falls into Simulator on WebXR-capable Android devices.
+   */
+  private handleLaunchAR() {
+    if (this.isLaunchingSession || this.endingSessionPromise) return;
+
+    // If XR Simulator is already running in desktop preview, resume scan screen directly
+    if (xb.core.simulatorRunning) {
+      this.settingsOverlay?.close();
+      this.mode = 'simulator';
+      this.screenState = 'scanning';
+      this.spatialCard?.setVisible(true);
+      this.syncOverlayVisibility();
+      this.pushLiveTelemetry(xb.core.camera);
+      return;
+    }
+
+    this.ensureDomOverlayBound();
+
+    const sessionManager = xb.core.webXRSessionManager;
+    if (sessionManager?.isXRSupported()) {
+      this.isLaunchingSession = true;
+      this.homeOverlay?.setBusy(true, 'AR 카메라 여는 중...');
+      try {
+        sessionManager.startSession();
+        return;
+      } catch (err) {
+        console.error('Failed to start WebXR AR session directly:', err);
+        this.isLaunchingSession = false;
+        this.homeOverlay?.setBusy(false);
+        this.homeOverlay?.showNotice(
+          'AR 세션이 정리되는 중입니다. 잠시 후 다시 "AR 카메라 스캔 시작"을 눌러주세요.',
+        );
+        return;
+      }
+    }
+
+    if (this.webxrSupported && xb.core.xrButton?.xrButtonElement) {
+      xb.core.xrButton.xrButtonElement.click();
+      return;
+    }
+
+    // Only on non-WebXR desktop browsers, allow XR Blocks Simulator preview
+    if (!this.webxrSupported && xb.core.xrButton?.startSimulator) {
+      this.isLaunchingSession = true;
+      this.homeOverlay?.setBusy(true, 'XR 시뮬레이터 준비 중...');
+      void Promise.resolve(xb.core.xrButton.startSimulator()).finally(() => {
+        this.isLaunchingSession = false;
+        this.homeOverlay?.setBusy(false);
+      });
+      return;
+    }
+
+    this.homeOverlay?.showNotice(
+      '이 브라우저에서는 WebXR AR 카메라를 지원하지 않습니다. Android Chrome(HTTPS)에서 열어주세요.',
+    );
+  }
+
+  update() {
+    const dt = Math.min(xb.getDeltaTime() || 0.016, 0.1);
+    const camera = xb.core.camera;
+    const isScanning = this.screenState === 'scanning';
+
+    if (!isScanning) return;
+
+    // Defensive invariant #1: if WebXR session ended silently without callback, recover cleanly to Home
+    if (
+      this.mode === 'webxr' &&
+      !xb.core.renderer.xr.isPresenting &&
+      !this.endingSessionPromise &&
+      !this.isLaunchingSession
+    ) {
+      this.onXRSessionEnded();
+      return;
+    }
+
+    // Defensive invariant #2: ensure Scan HUD (`← 메인`, `⚙ 설정`, 2D minimap) NEVER disappears while scanning
+    if (this.hudOverlay && !this.hudOverlay.isVisible()) {
+      this.syncOverlayVisibility();
+    }
+
+    // 1. Motion analysis, fast-turn gating & Origin Anchor drift compensation
+    if (this.driftRelocalizer) {
+      this.lastMotion = this.driftRelocalizer.update(
+        dt,
+        camera,
+        this.mode === 'webxr',
+        this.pathTrail?.getTotalDistance() ?? 0,
+        null,
+      );
+    }
+
+    // Place 3D SpatialControlCard right in front of XR camera if dom-overlay wasn't granted
+    if (this.pendingCardPlacementFrames > 0 && this.spatialCard && this.mode === 'webxr') {
+      this.pendingCardPlacementFrames--;
+      if (this.pendingCardPlacementFrames === 0) {
+        this.spatialCard.placeInFrontOfCamera(camera);
+      }
+    }
+
+    // 2. Pure WebXR AR Plane & Mesh Sync (1:1 Map + lastChangedTime gating)
+    if (this.slamMapper) {
+      const simPlanes = this.mode === 'simulator' ? (xb.world?.planes?.get() ?? []) : undefined;
+      this.slamMapper.updateSlam(
+        dt,
+        camera,
+        true,
+        this.lastMotion,
+        this.driftRelocalizer?.isRecentlyRelocalized() ?? false,
+        xb.core.currentFrame,
+        simPlanes,
+      );
+
+      // 3. Exact Plane-to-Plane Corner/Crease Edge Extraction (ONLY when topologyVersion changes)
+      if (this.edgeExtractor) {
+        const topoVer = this.slamMapper.getTopologyVersion();
+        if (topoVer !== (this.edgeExtractor.userData.lastSyncedVer as number | undefined)) {
+          this.edgeExtractor.userData.lastSyncedVer = topoVer;
+          this.edgeExtractor.syncFromPlanes(
+            this.slamMapper.getStructuralPlaneInputs(),
+            topoVer,
+          );
+        }
+      }
+    }
+
+    // 4. Record 6DoF Trajectory Trail in MapRoot frame
+    this.pathTrail?.sampleMapPosition(this.lastMotion.mapSpaceCameraPos);
+
+    // 5. Animate Anchor Pins & Distance Labels
+    this.anchorManager?.updateAnchors(dt, camera);
+
+    // 6. Throttled HUD & Spatial Card Telemetry (~15 Hz)
+    this.hudThrottleAccum += dt;
+    if (this.hudThrottleAccum >= 0.066) {
+      this.hudThrottleAccum = 0;
+      this.pushLiveTelemetry(camera);
+    }
+  }
+
+  private buildTelemetry(camera: THREE.Camera): SlamTelemetry {
+    const stats = this.slamMapper?.getAggregateStats() ?? {
+      planeCount: 0,
+      lockedPlaneCount: 0,
+      wallCount: 0,
+      stepCount: 0,
+      totalAreaM2: 0,
+      avgConfidence: 0,
+    };
+    const reloc = this.driftRelocalizer?.getStats() ?? {
+      relocalizationCount: 0,
+      lastErrorMeters: 0,
+      lastErrorDeg: 0,
+      angularSpeedDegPerSec: 0,
+    };
+
+    const camPos =
+      this.screenState === 'scanning'
+        ? this.lastMotion.mapSpaceCameraPos
+        : camera.getWorldPosition(_fallbackCamPos);
+    const forwardXZ =
+      this.screenState === 'scanning'
+        ? this.lastMotion.forwardXZ
+        : extractHorizontalForwardXZ(camera, 0);
+
+    return {
+      screenState: this.screenState,
+      trackingState: this.slamMapper?.getTrackingState() ?? 'Searching',
+      mode: this.mode,
+      minimapMode: this.minimapMode,
+      planeCount: stats.planeCount,
+      lockedPlaneCount: stats.lockedPlaneCount,
+      wallCount: stats.wallCount,
+      stepCount: stats.stepCount,
+      edgeSegmentCount: this.edgeExtractor?.getEdgeSegmentCount() ?? 0,
+      edgeDetectionEnabled: this.edgeExtractor?.isEnabled() ?? true,
+      totalAreaM2: stats.totalAreaM2,
+      avgConfidence: stats.avgConfidence,
+      cameraPosition: camPos,
+      cameraForwardXZ: forwardXZ,
+      originPosition: this.driftRelocalizer?.getOriginPosition() ?? null,
+      pathDistanceM: this.pathTrail?.getTotalDistance() ?? 0,
+      anchorCount: this.anchorManager?.getAnchorCount() ?? 0,
+      gridOpacity: this.slamMapper?.getGridOpacity() ?? INITIAL_GRID_OPACITY,
+      mapLocked: this.slamMapper?.isMapLocked() ?? false,
+      fastTurningGated: this.lastMotion.fastTurningGated,
+      angularSpeedDegPerSec: reloc.angularSpeedDegPerSec,
+      relocalizationCount: reloc.relocalizationCount,
+      lastDriftErrorM: reloc.lastErrorMeters,
+      lastDriftErrorDeg: reloc.lastErrorDeg,
+      webxrSupported: this.webxrSupported,
+    };
+  }
+
+  private pushLiveTelemetry(camera: THREE.Camera) {
+    if (!this.slamMapper || !this.pathTrail || !this.anchorManager) return;
+    const telemetry = this.buildTelemetry(camera);
+    this.spatialCard?.updateTelemetry(telemetry);
+    this.hudOverlay?.update(
+      telemetry,
+      this.slamMapper.getPlaneSnapshots(),
+      this.pathTrail.getTrailPoints(),
+      this.anchorManager.getAnchorSnapshots(camera),
+      this.edgeExtractor?.getEdgeSegments2D(),
+    );
+  }
+
+  private refreshHomeOverview(camera: THREE.Camera) {
+    if (!this.slamMapper || !this.pathTrail || !this.anchorManager) return;
+    const telemetry = this.buildTelemetry(camera);
+    this.homeOverlay?.update(
+      telemetry,
+      this.slamMapper.getPlaneSnapshots(),
+      this.pathTrail.getTrailPoints(),
+      this.anchorManager.getAnchorSnapshots(camera),
+      this.edgeExtractor?.getEdgeSegments2D(),
+    );
+  }
+
+  dispose() {
+    window.removeEventListener('resize', this.onViewportResize);
+    window.removeEventListener('orientationchange', this.onViewportResize);
+
+    const renderer = xb.core.renderer;
+    if (renderer instanceof THREE.WebGLRenderer) {
+      if (this.onContextLost) {
+        renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
+      }
+      if (this.onContextRestored) {
+        renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestored);
+      }
+    }
+    this.settingsOverlay?.dispose();
+    this.homeOverlay?.dispose();
+    this.hudOverlay?.dispose();
+    this.driftRelocalizer?.dispose();
+    this.edgeExtractor?.dispose();
+    this.slamMapper?.dispose();
+    this.pathTrail?.dispose();
+    this.anchorManager?.dispose();
+  }
+}

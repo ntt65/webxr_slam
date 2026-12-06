@@ -1,0 +1,10 @@
+{
+  "name": "Spatial SLAM Mapper",
+  "description": "Real-time WebXR & XR Blocks SLAM spatial mapping overlay with progressive plane detection, 6DoF trajectory trail, interactive anchor pins, and desktop 3D room simulation.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
