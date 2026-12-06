@@ -17,6 +17,7 @@ export interface SpatialControlCardHandlers {
  * and live telemetry remain directly usable in 3D space.
  */
 export class SpatialControlCard {
+  private recordingStatus = '';
   readonly card: xb.UICard;
 
   private readonly statusText: xb.UIText;
@@ -195,7 +196,7 @@ export class SpatialControlCard {
     this.statusText.text = `SLAM: ${t.trackingState}`;
     this.statusText.style.color = colorMap[t.trackingState];
 
-    this.metricsText.text = `Planes: ${t.planeCount} (W:${t.wallCount} S:${t.stepCount}) · Edges: ${t.edgeSegmentCount} · ${t.totalAreaM2.toFixed(1)} m²`;
+    this.metricsText.text = `Planes: ${t.planeCount} (W:${t.wallCount} S:${t.stepCount}) · Edges: ${t.edgeSegmentCount} · ${t.totalAreaM2.toFixed(1)} m²\n${this.recordingStatus}`;
 
     const p = t.cameraPosition;
     const fx = (v: number) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2));
@@ -203,6 +204,10 @@ export class SpatialControlCard {
 
     this.lockBtn.label = t.mapLocked ? 'Map Lock: ON' : 'Map Lock: OFF';
     this.lockBtn.icon = t.mapLocked ? 'lock' : 'lock_open';
+  }
+
+  setRecordingStatus(message: string) {
+    this.recordingStatus = message;
   }
 
   /** Place the 3D control card comfortably in front of the user's current view */

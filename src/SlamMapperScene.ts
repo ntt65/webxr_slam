@@ -9,6 +9,9 @@ import {
 import { PathTrailVisualizer } from './slam/PathTrailVisualizer.ts';
 import { PlaneIntersectionEdgeExtractor } from './slam/PlaneIntersectionEdgeExtractor.ts';
 import { ProgressiveSlamMapper } from './slam/ProgressiveSlamMapper.ts';
+import { ScanRecorder } from './slam/ScanRecorder.ts';
+import { SurfaceObservationMapper } from './slam/SurfaceObservationMapper.ts';
+import { ScanSessionCheckpoint } from './slam/ScanSessionCheckpoint.ts';
 import type {
   AppScreenState,
   MinimapOrientationMode,
@@ -40,6 +43,9 @@ const _fallbackCamPos = new THREE.Vector3();
  */
 export class SlamMapperScene extends xb.Script {
   private mapRoot = new THREE.Group();
+  private readonly surfaceObservations = new SurfaceObservationMapper();
+  private readonly checkpoint = new ScanSessionCheckpoint();
+  private supplementalScanEnabled = true;
   private slamMapper?: ProgressiveSlamMapper;
   private edgeExtractor?: PlaneIntersectionEdgeExtractor;
   private pathTrail?: PathTrailVisualizer;
@@ -59,6 +65,14 @@ export class SlamMapperScene extends xb.Script {
   private pendingCardPlacementFrames = 0;
   private endingSessionPromise: Promise<void> | null = null;
   private isLaunchingSession = false;
+  private scanRecorder?: ScanRecorder;
+  private recordingGeneration = 0;
+  private recordingReferenceSpace?: XRReferenceSpace;
+  private readonly onRecordingReset = (event: XRReferenceSpaceEvent) => {
+    this.scanRecorder?.recordEvent('reference-space-reset', {
+      transform: event.transform ? Array.from(event.transform.matrix) : null,
+    });
+  };
 
   private lastMotion: MotionGateSnapshot = {
     angularSpeedDegPerSec: 0,
@@ -107,6 +121,7 @@ export class SlamMapperScene extends xb.Script {
     // 1. Unified MapRoot Group (shifts rigidly during drift relocalization)
     this.mapRoot.name = 'SlamMapRoot';
     this.add(this.mapRoot);
+    this.mapRoot.add(this.surfaceObservations);
 
     // 2. 5-Layer Drift Relocalizer & Origin Anchor Controller
     this.driftRelocalizer = new DriftRelocalizer(this.mapRoot, (info) => {
@@ -176,6 +191,12 @@ export class SlamMapperScene extends xb.Script {
         onPinAtCrosshair: () => void this.handlePinAtCrosshair(),
         onClearAnchors: () => this.handleClearAnchors(),
         onResetMap: () => this.handleResetMap(false),
+        onMarkScanProblem: () => {
+          const recorded = this.scanRecorder?.recordEvent('problem-marker');
+          this.hudOverlay?.showToast(recorded
+            ? '현재 시점을 스캔 기록에 표시했습니다.'
+            : '스캔 기록 상태를 확인해 주세요.');
+        },
       },
     );
 
@@ -206,6 +227,14 @@ export class SlamMapperScene extends xb.Script {
         onToggleEdgeDetection: () => this.handleToggleEdgeDetection(),
         onToggleMapLock: () => this.handleToggleMapLock(),
         onResetMap: () => this.handleResetMap(this.screenState !== 'scanning'),
+        onSupplementalScanChange: (enabled) => {
+          this.supplementalScanEnabled = enabled;
+          this.surfaceObservations.visible = enabled;
+          const session = xb.core.renderer.xr?.getSession?.();
+          if (!enabled) this.surfaceObservations.detach();
+          else if (session && this.mode === 'webxr') void this.surfaceObservations.attachSession(session);
+          this.scanRecorder?.recordEvent('supplemental-mode', { enabled });
+        },
       },
     );
 
@@ -273,9 +302,13 @@ export class SlamMapperScene extends xb.Script {
       | (XRSessionInit & { domOverlay?: { root: Element } })
       | undefined;
     if (sessionOptions && overlayRoot) {
-      const deduped = Array.from(new Set(sessionOptions.optionalFeatures ?? []));
+      const deduped = Array.from(new Set([...(sessionOptions.optionalFeatures ?? []), 'depth-sensing']));
+      sessionOptions.depthSensing ??= {
+        usagePreference: ['cpu-optimized'],
+        dataFormatPreference: ['luminance-alpha', 'float32'],
+      };
       if (!deduped.includes('dom-overlay')) deduped.push('dom-overlay');
-      sessionOptions.optionalFeatures = deduped;
+      sessionOptions.optionalFeatures = this.supplementalScanEnabled ? deduped : deduped.filter(feature => feature !== 'depth-sensing');
       sessionOptions.domOverlay = { root: overlayRoot };
     }
   }
@@ -314,6 +347,7 @@ export class SlamMapperScene extends xb.Script {
     this.pendingCardPlacementFrames = domOverlayActive ? 0 : 8;
 
     this.slamMapper?.resetMap();
+    this.surfaceObservations.reset();
     this.edgeExtractor?.reset();
     if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
     this.pathTrail?.reset();
@@ -321,9 +355,12 @@ export class SlamMapperScene extends xb.Script {
     this.driftRelocalizer?.reset();
 
     if (session) {
+      this.checkpoint.start(session);
+      if (this.supplementalScanEnabled) void this.surfaceObservations.attachSession(session);
       void this.slamMapper?.attachXRSession(session);
       this.driftRelocalizer?.attachReferenceSpace(xb.core.renderer.xr?.getReferenceSpace?.());
     }
+    this.startScanRecording(session);
 
     // Render 2D minimap and HUD immediately on frame 0 so it never starts blank
     this.hudThrottleAccum = 0;
@@ -355,6 +392,7 @@ export class SlamMapperScene extends xb.Script {
     this.pathTrail?.reset();
     this.driftRelocalizer?.reset();
 
+    this.startScanRecording();
     this.hudThrottleAccum = 0;
     this.pushLiveTelemetry(xb.core.camera);
     this.hudOverlay?.showToast('XR 시뮬레이터 미리보기 모드');
@@ -366,11 +404,14 @@ export class SlamMapperScene extends xb.Script {
       return;
     }
 
+    void this.finishScanRecording('session-end');
     this.isLaunchingSession = false;
     this.endingSessionPromise = null;
     this.homeOverlay?.setBusy(false);
     this.mode = 'idle';
     this.slamMapper?.detachXRSession();
+    this.surfaceObservations.detach();
+    this.checkpoint.stop();
     this.driftRelocalizer?.detachReferenceSpace();
     this.spatialCard?.setVisible(false);
     this.settingsOverlay?.close();
@@ -483,6 +524,7 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private handleReturnHome() {
+    void this.finishScanRecording('home');
     this.settingsOverlay?.close();
     this.screenState = 'home';
     this.spatialCard?.setVisible(false);
@@ -492,6 +534,7 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private handleFinishSession() {
+    void this.finishScanRecording('finish');
     this.settingsOverlay?.close();
     this.screenState = 'finished';
     this.spatialCard?.setVisible(false);
@@ -547,6 +590,7 @@ export class SlamMapperScene extends xb.Script {
     if (!this.slamMapper) return;
     const next = !this.slamMapper.isMapLocked();
     this.slamMapper.setMapLocked(next);
+    this.scanRecorder?.recordEvent('map-lock', { locked: next });
     if (this.settingsOverlay?.isOpen()) {
       this.settingsOverlay.sync(this.buildTelemetry(xb.core.camera));
     }
@@ -559,6 +603,7 @@ export class SlamMapperScene extends xb.Script {
 
   private handleRecalibratePose() {
     if (!this.driftRelocalizer) return;
+    this.scanRecorder?.recordEvent('manual-recalibration');
     this.driftRelocalizer.recalibrateNow(xb.core.camera);
   }
 
@@ -582,6 +627,9 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private handleResetMap(refreshHome: boolean) {
+    this.checkpoint.clear();
+    this.surfaceObservations.reset();
+    this.scanRecorder?.recordEvent('map-reset');
     this.slamMapper?.resetMap();
     this.edgeExtractor?.reset();
     if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
@@ -656,6 +704,32 @@ export class SlamMapperScene extends xb.Script {
     );
   }
 
+  private startScanRecording(session?: XRSession) {
+    void this.finishScanRecording('restart');
+    const generation = ++this.recordingGeneration;
+    try {
+      this.scanRecorder = new ScanRecorder(this.mode, session, (message) => {
+        if (generation !== this.recordingGeneration) return;
+        this.hudOverlay?.setRecordingStatus(message);
+        this.spatialCard?.setRecordingStatus(message);
+        if (message.includes('중단') || message.includes('한도')) this.hudOverlay?.showToast(message);
+      });
+      this.scanRecorder.recordEvent('supplemental-mode', { enabled: this.supplementalScanEnabled });
+    } catch (error) {
+      this.hudOverlay?.setRecordingStatus(`기록 시작 실패 · ${String(error)}`);
+    }
+  }
+
+  private async finishScanRecording(reason: string) {
+    const recorder = this.scanRecorder;
+    this.scanRecorder = undefined;
+    this.recordingReferenceSpace?.removeEventListener('reset', this.onRecordingReset);
+    this.recordingReferenceSpace = undefined;
+    if (!recorder) return;
+    await recorder.finish(reason);
+    this.homeOverlay?.refreshScanRecords();
+  }
+
   update() {
     const dt = Math.min(xb.getDeltaTime() || 0.016, 0.1);
     const camera = xb.core.camera;
@@ -680,6 +754,20 @@ export class SlamMapperScene extends xb.Script {
     }
 
     // 1. Motion analysis, fast-turn gating & Origin Anchor drift compensation
+    const frame = xb.core.currentFrame;
+    const referenceSpace = xb.core.renderer.xr.getReferenceSpace?.() ?? null;
+    if (this.mode === 'webxr' && referenceSpace) this.driftRelocalizer?.attachReferenceSpace(referenceSpace);
+    if (frame && referenceSpace && this.slamMapper && this.checkpoint.waiting) {
+      const resumed = this.checkpoint.restore(frame, referenceSpace);
+      if (resumed) {
+        this.driftRelocalizer?.alignMap(resumed.transform);
+        this.slamMapper.restoreCheckpointPlanes(resumed.planes);
+        this.scanRecorder?.recordEvent('checkpoint-restored', { planes: resumed.planes });
+        this.hudOverlay?.showToast('이전 공간 지도를 이어서 스캔합니다.');
+      } else if (!this.checkpoint.waiting) {
+        this.hudOverlay?.showToast('이전 지도의 위치를 찾지 못해 새 스캔을 시작합니다.');
+      }
+    }
     if (this.driftRelocalizer) {
       this.lastMotion = this.driftRelocalizer.update(
         dt,
@@ -699,7 +787,7 @@ export class SlamMapperScene extends xb.Script {
     }
 
     // 2. Pure WebXR AR Plane & Mesh Sync (1:1 Map + lastChangedTime gating)
-    if (this.slamMapper) {
+    if (this.slamMapper && !this.checkpoint.waiting) {
       const simPlanes = this.mode === 'simulator' ? (xb.world?.planes?.get() ?? []) : undefined;
       this.slamMapper.updateSlam(
         dt,
@@ -725,10 +813,31 @@ export class SlamMapperScene extends xb.Script {
     }
 
     // 4. Record 6DoF Trajectory Trail in MapRoot frame
-    this.pathTrail?.sampleMapPosition(this.lastMotion.mapSpaceCameraPos);
+    if (!this.checkpoint.waiting) this.pathTrail?.sampleMapPosition(this.lastMotion.mapSpaceCameraPos);
 
     // 5. Animate Anchor Pins & Distance Labels
     this.anchorManager?.updateAnchors(dt, camera);
+    if (frame && referenceSpace && this.supplementalScanEnabled && !this.checkpoint.waiting && !this.slamMapper?.isMapLocked() && !this.lastMotion.fastTurningGated) {
+      const observation = this.surfaceObservations.sample(frame, referenceSpace, this.mapRoot.matrixWorld, Boolean(this.scanRecorder));
+      if (observation) this.scanRecorder?.recordEvent('supplemental-samples', observation);
+    }
+    if (frame && referenceSpace && this.slamMapper) {
+      this.checkpoint.save(frame, referenceSpace, this.mapRoot.matrixWorld, () => this.slamMapper?.checkpointPlanes() ?? []);
+    }
+
+    if (this.scanRecorder) {
+      if (referenceSpace && referenceSpace !== this.recordingReferenceSpace) {
+        this.recordingReferenceSpace?.removeEventListener('reset', this.onRecordingReset);
+        this.recordingReferenceSpace = referenceSpace;
+        referenceSpace.addEventListener('reset', this.onRecordingReset);
+      }
+      if (!this.checkpoint.waiting) this.scanRecorder.captureFrame(
+        xb.core.currentFrame,
+        referenceSpace,
+        this.buildTelemetry(camera),
+        this.mapRoot.matrixWorld.elements,
+      );
+    }
 
     // 6. Throttled HUD & Spatial Card Telemetry (~15 Hz)
     this.hudThrottleAccum += dt;
@@ -739,6 +848,12 @@ export class SlamMapperScene extends xb.Script {
   }
 
   private buildTelemetry(camera: THREE.Camera): SlamTelemetry {
+    const session = xb.core.renderer.xr?.getSession?.() as (XRSession & { enabledFeatures?: readonly string[] }) | null | undefined;
+    const features = session?.enabledFeatures;
+    const featureStatus = this.checkpoint.waiting ? '이전 지도 앵커 찾는 중' : this.mode !== 'webxr' ? '시뮬레이터' : features
+      ? [['plane-detection', '평면'], ['mesh-detection', '메시'], ['depth-sensing', '깊이'], ['hit-test', '히트 테스트']]
+        .filter(([feature]) => features.includes(feature)).map(([, label]) => label).join(' · ') || '관측 기능 미허용'
+      : '기능 허용 정보 미제공';
     const stats = this.slamMapper?.getAggregateStats() ?? {
       planeCount: 0,
       lockedPlaneCount: 0,
@@ -789,6 +904,13 @@ export class SlamMapperScene extends xb.Script {
       lastDriftErrorM: reloc.lastErrorMeters,
       lastDriftErrorDeg: reloc.lastErrorDeg,
       webxrSupported: this.webxrSupported,
+      supplementalScanEnabled: this.supplementalScanEnabled,
+      scanDiagnostics: {
+        featureStatus,
+        ...(this.slamMapper?.getObservationCounts() ?? { meshCount: 0, retainedPlanes: 0 }),
+        surfacePoints: this.surfaceObservations.count,
+        depthTriangles: this.surfaceObservations.triangleCount,
+      },
     };
   }
 
@@ -802,6 +924,7 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail.getTrailPoints(),
       this.anchorManager.getAnchorSnapshots(camera),
       this.edgeExtractor?.getEdgeSegments2D(),
+      [...this.slamMapper.getMeshMapPoints(), ...(this.supplementalScanEnabled ? this.surfaceObservations.mapPoints() : [])],
     );
   }
 
@@ -814,12 +937,14 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail.getTrailPoints(),
       this.anchorManager.getAnchorSnapshots(camera),
       this.edgeExtractor?.getEdgeSegments2D(),
+      [...this.slamMapper.getMeshMapPoints(), ...(this.supplementalScanEnabled ? this.surfaceObservations.mapPoints() : [])],
     );
   }
 
   dispose() {
     window.removeEventListener('resize', this.onViewportResize);
     window.removeEventListener('orientationchange', this.onViewportResize);
+    void this.finishScanRecording('dispose');
 
     const renderer = xb.core.renderer;
     if (renderer instanceof THREE.WebGLRenderer) {
@@ -836,6 +961,8 @@ export class SlamMapperScene extends xb.Script {
     this.driftRelocalizer?.dispose();
     this.edgeExtractor?.dispose();
     this.slamMapper?.dispose();
+    this.surfaceObservations.dispose();
+    this.checkpoint.stop();
     this.pathTrail?.dispose();
     this.anchorManager?.dispose();
   }

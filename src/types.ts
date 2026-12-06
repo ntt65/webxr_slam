@@ -96,4 +96,6 @@ export interface SlamTelemetry {
   lastDriftErrorM: number;
   lastDriftErrorDeg: number;
   webxrSupported: boolean;
+  scanDiagnostics?: { featureStatus: string; meshCount: number; retainedPlanes: number; surfacePoints: number; depthTriangles: number };
+  supplementalScanEnabled?: boolean;
 }

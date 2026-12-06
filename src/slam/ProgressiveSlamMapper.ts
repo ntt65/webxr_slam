@@ -15,7 +15,7 @@ import type {
 import type { MotionGateSnapshot } from './DriftRelocalizer.ts';
 import type { StructuralPlaneInput } from './PlaneIntersectionEdgeExtractor.ts';
 
-interface WebXRPlaneLike {
+export interface WebXRPlaneLike {
   planeSpace: XRSpace;
   polygon: ReadonlyArray<{ x: number; y: number; z: number }>;
   orientation?: string;
@@ -31,8 +31,8 @@ interface WebXRMeshLike {
   lastChangedTime?: number;
 }
 
-interface WebXRFrameLike {
-  getPose(space: XRSpace, baseSpace: XRSpace): XRPose | undefined;
+export interface WebXRFrameLike {
+  getPose(space: XRSpace, baseSpace: XRSpace): { transform: { matrix: ArrayLike<number> } } | null | undefined;
   detectedPlanes?: Set<WebXRPlaneLike>;
   detectedMeshes?: Set<WebXRMeshLike>;
 }
@@ -56,6 +56,8 @@ interface PlaneRecord {
   locked: boolean;
   lockedNotified: boolean;
   materialized: boolean;
+  tracked: boolean;
+  lastEdgeMatrix: THREE.Matrix4;
   areaM2: number;
   /** Cached ARCore/WebXR lastChangedTime so geometry only rebuilds when ARCore actually changes it */
   xrLastChangedTime: number;
@@ -64,6 +66,14 @@ interface PlaneRecord {
   outlineLoop: THREE.LineLoop;
   gridMaterial: THREE.ShaderMaterial;
   outlineMaterial: THREE.LineBasicMaterial;
+}
+
+export interface StoredSlamPlane {
+  matrix: number[];
+  hull: Vec2Point[];
+  label: string;
+  category: PlaneCategory;
+  orientation: PlaneOrientation;
 }
 
 export interface ProgressiveSlamCallbacks {
@@ -97,6 +107,23 @@ function computePolygonArea(poly: Vec2Point[]): number {
     area += a.x * b.y - b.x * a.y;
   }
   return Math.abs(area) * 0.5;
+}
+
+function containsPoint(polygon: Vec2Point[], x: number, y: number): boolean {
+  let inside = false;
+  for (let index = 0; index < polygon.length; index++) {
+    const a = polygon[index];
+    const b = polygon[(index + 1) % polygon.length];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const squaredLength = dx * dx + dy * dy;
+    if (squaredLength > 0) {
+      const fraction = THREE.MathUtils.clamp(((x - a.x) * dx + (y - a.y) * dy) / squaredLength, 0, 1);
+      if (Math.hypot(x - a.x - fraction * dx, y - a.y - fraction * dy) <= 0.015) return true;
+    }
+    if ((a.y > y) !== (b.y > y) && x < a.x + (y - a.y) * dx / dy) inside = !inside;
+  }
+  return inside;
 }
 
 function classifySemanticLabel(label?: string, orientation?: string): PlaneCategory {
@@ -241,6 +268,12 @@ export class ProgressiveSlamMapper extends THREE.Group {
     return this.topologyVersion;
   }
 
+  getObservationCounts() {
+    let retainedPlanes = 0;
+    for (const record of this.planes.values()) if (record.materialized && !record.tracked) retainedPlanes++;
+    return { meshCount: this.xrMeshMap.size, retainedPlanes };
+  }
+
   getCurrentHoverHit(): SlamHitResult | null {
     return this.currentHoverHit;
   }
@@ -338,6 +371,34 @@ export class ProgressiveSlamMapper extends THREE.Group {
     return out;
   }
 
+  checkpointPlanes(): StoredSlamPlane[] {
+    return [...this.planes.values()].filter(record => record.materialized && record.locked)
+      .slice(-128).map(record => ({
+        matrix: record.localMatrix.toArray(),
+        hull: record.displayHull2D.map(point => ({ ...point })),
+        label: record.label,
+        category: record.category,
+        orientation: record.orientation,
+      }));
+  }
+
+  restoreCheckpointPlanes(planes: readonly StoredSlamPlane[]) {
+    for (const plane of planes) {
+      _localMat.fromArray(plane.matrix).decompose(_posePos, _poseQuat, _poseScale);
+      const id = `restored_plane_${++this.xrPlaneSeq}`;
+      const record = this.createPlaneRecord(id, plane.label, plane.category, plane.orientation, _posePos, _poseQuat);
+      record.displayHull2D = plane.hull;
+      record.areaM2 = computePolygonArea(plane.hull);
+      record.tracked = false;
+      record.locked = true;
+      record.lockedNotified = true;
+      record.materialized = true;
+      record.group.visible = false;
+      this.planes.set(id, record);
+    }
+    this.topologyVersion++;
+  }
+
   async attachXRSession(session: XRSession) {
     this.detachXRSession();
     try {
@@ -394,7 +455,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
     }
 
     // Determine authoritative SLAM status
-    const materializedCount = this.getMaterializedCount();
+    const materializedCount = this.getMaterializedCount() + this.xrMeshMap.size;
     if (this.mapLocked && materializedCount > 0) {
       this.trackingState = 'Locked';
     } else if (isRecentlyRelocalized && materializedCount > 0) {
@@ -428,7 +489,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
   private getMaterializedCount(): number {
     let n = 0;
     for (const rec of this.planes.values()) {
-      if (rec.materialized) n++;
+      if (rec.materialized && rec.tracked) n++;
     }
     return n;
   }
@@ -494,6 +555,8 @@ export class ProgressiveSlamMapper extends THREE.Group {
       locked: false,
       lockedNotified: false,
       materialized: false,
+      tracked: true,
+      lastEdgeMatrix: group.matrix.clone(),
       areaM2: 0,
       xrLastChangedTime: -1,
       group,
@@ -505,19 +568,23 @@ export class ProgressiveSlamMapper extends THREE.Group {
   }
 
   private syncWebXRFrame(xrFrame: XRFrame | null, simulatorPlanes: xb.DetectedPlane[]) {
-    this.updateMatrixWorld(true);
-    _invMapperWorld.copy(this.matrixWorld).invert();
-
     const frameLike = xrFrame as WebXRFrameLike | null;
     const refSpace = xb.core.renderer.xr?.getReferenceSpace?.() ?? null;
+    if (frameLike && refSpace) this.ingestObservations(frameLike, refSpace);
 
-    if (frameLike?.detectedPlanes && refSpace) {
-      this.syncNativeXRPlanes(frameLike, frameLike.detectedPlanes, refSpace);
-    } else if (xb.core.simulatorRunning && simulatorPlanes.length > 0) {
+    if (xb.core.simulatorRunning && simulatorPlanes.length > 0) {
+      this.updateWorldMatrix(true, false);
+      _invMapperWorld.copy(this.matrixWorld).invert();
       this.syncSimulatorPlanes(simulatorPlanes);
     }
+  }
 
-    if (frameLike?.detectedMeshes && refSpace) {
+  ingestObservations(frameLike: WebXRFrameLike, refSpace: XRReferenceSpace) {
+    if (this.mapLocked) return;
+    this.updateWorldMatrix(true, false);
+    _invMapperWorld.copy(this.matrixWorld).invert();
+    if (frameLike.detectedPlanes) this.syncNativeXRPlanes(frameLike, frameLike.detectedPlanes, refSpace);
+    if (frameLike.detectedMeshes) {
       this.syncNativeXRMeshes(frameLike, frameLike.detectedMeshes, refSpace);
     }
   }
@@ -529,14 +596,16 @@ export class ProgressiveSlamMapper extends THREE.Group {
   ) {
     let topologyChanged = false;
 
-    // 1. Immediately remove & dispose planes subsumed or dropped by ARCore
+    // Keep a bounded map of stable observations when the runtime drops their live handles.
     for (const [xrPlane, rec] of this.xrPlaneMap.entries()) {
-      if (!detectedPlanes.has(xrPlane)) {
-        this.disposePlaneRecord(rec);
-        this.planes.delete(rec.id);
-        this.xrPlaneMap.delete(xrPlane);
-        topologyChanged = true;
-      }
+      if (detectedPlanes.has(xrPlane)) continue;
+      this.xrPlaneMap.delete(xrPlane);
+      rec.tracked = false;
+      rec.group.visible = false;
+      if (rec.locked) continue;
+      this.disposePlaneRecord(rec);
+      this.planes.delete(rec.id);
+      topologyChanged = true;
     }
 
     let lowestFloorY = this.getPrimaryFloorY();
@@ -547,7 +616,14 @@ export class ProgressiveSlamMapper extends THREE.Group {
     // 2. Create or update existing XRPlanes 1:1
     for (const xrPlane of detectedPlanes) {
       const pose = frame.getPose(xrPlane.planeSpace, refSpace);
-      if (!pose) continue;
+      if (!pose) {
+        const record = this.xrPlaneMap.get(xrPlane);
+        if (record) {
+          record.tracked = false;
+          record.group.visible = false;
+        }
+        continue;
+      }
 
       _poseMat.fromArray(pose.transform.matrix);
       _localMat.multiplyMatrices(_invMapperWorld, _poseMat);
@@ -555,7 +631,9 @@ export class ProgressiveSlamMapper extends THREE.Group {
       // Align Three.js local XY plane geometry with WebXR plane local XZ (normal +Y -> +Z)
       _poseQuat.multiply(_rotFixPlaneXY);
 
-      const isVertical = (xrPlane.orientation ?? '').toLowerCase() === 'vertical';
+      const orientation = xrPlane.orientation?.toLowerCase();
+      const isVertical = orientation === 'vertical' ||
+        (!orientation && Math.abs(_normal.copy(_upVec).applyQuaternion(_poseQuat).y) < 0.26);
       if (!isVertical && _posePos.y < lowestFloorY) {
         lowestFloorY = _posePos.y;
       }
@@ -583,17 +661,29 @@ export class ProgressiveSlamMapper extends THREE.Group {
         this.planes.set(id, rec);
         topologyChanged = true;
       } else {
+        rec.tracked = true;
+        rec.group.visible = true;
         rec.group.position.copy(_posePos);
         rec.group.quaternion.copy(_poseQuat);
         rec.group.updateMatrix();
         rec.localMatrix.copy(rec.group.matrix);
         rec.center.copy(_posePos);
         rec.quaternion.copy(_poseQuat);
+        const matrix = rec.group.matrix.elements;
+        if (rec.lastEdgeMatrix.elements.some((value, index) => Math.abs(value - matrix[index]) >= 0.02)) {
+          rec.lastEdgeMatrix.copy(rec.group.matrix);
+          topologyChanged = true;
+        }
 
-        if (!isVertical) {
+        const nextOrientation = isVertical ? 'vertical' : 'horizontal';
+        if (nextOrientation !== rec.orientation) {
+          rec.orientation = nextOrientation;
+          topologyChanged = true;
+        }
+        {
           const { category, label } = this.classifyWebXRPlane(
             xrPlane.semanticLabel,
-            false,
+            isVertical,
             _posePos.y,
             lowestFloorY,
           );
@@ -623,6 +713,16 @@ export class ProgressiveSlamMapper extends THREE.Group {
         const area = computePolygonArea(poly2D);
         if (area < 0.025) continue;
 
+        // Replace fully covered archived observations instead of counting them twice.
+        for (const previous of this.planes.values()) {
+          if (previous.tracked || previous.orientation !== rec.orientation) continue;
+          const relative = new THREE.Matrix4().copy(rec.localMatrix).invert().multiply(previous.localMatrix);
+          const projected = previous.displayHull2D.map(point => new THREE.Vector3(point.x, point.y, 0).applyMatrix4(relative));
+          if (!projected.every(point => Math.abs(point.z) < 0.08 && containsPoint(poly2D, point.x, point.y))) continue;
+          this.disposePlaneRecord(previous);
+          this.planes.delete(previous.id);
+        }
+
         rec.displayHull2D = poly2D;
         rec.areaM2 = area;
         rec.materialized = true;
@@ -645,6 +745,13 @@ export class ProgressiveSlamMapper extends THREE.Group {
         }
         topologyChanged = true;
       }
+    }
+
+    const archived = [...this.planes.values()].filter(record => !record.tracked);
+    for (const record of archived.slice(0, Math.max(0, archived.length - 128))) {
+      this.disposePlaneRecord(record);
+      this.planes.delete(record.id);
+      topologyChanged = true;
     }
 
     if (topologyChanged) {
@@ -727,6 +834,21 @@ export class ProgressiveSlamMapper extends THREE.Group {
         entry.lastChangedTime = changedTime;
       }
     }
+  }
+
+  getMeshMapPoints(): THREE.Vector3[] {
+    const points: THREE.Vector3[] = [];
+    const budget = Math.max(1, Math.floor(800 / Math.max(1, this.xrMeshMap.size)));
+    for (const { mesh } of this.xrMeshMap.values()) {
+      const position = mesh.geometry.getAttribute('position');
+      if (!position) continue;
+      mesh.updateMatrix();
+      const stride = Math.max(1, Math.ceil(position.count / budget));
+      for (let index = 0; index < position.count && points.length < 800; index += stride) {
+        points.push(new THREE.Vector3().fromBufferAttribute(position, index).applyMatrix4(mesh.matrix));
+      }
+    }
+    return points;
   }
 
   private syncSimulatorPlanes(detectedPlanes: xb.DetectedPlane[]) {
@@ -883,7 +1005,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
   private getMappedGridMeshes(): THREE.Mesh[] {
     const list: THREE.Mesh[] = [];
     for (const rec of this.planes.values()) {
-      if (rec.materialized && rec.displayHull2D.length >= 3) {
+      if (rec.tracked && rec.materialized && rec.displayHull2D.length >= 3) {
         list.push(rec.gridMesh);
       }
     }

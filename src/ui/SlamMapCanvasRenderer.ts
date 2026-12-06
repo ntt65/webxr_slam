@@ -30,6 +30,7 @@ export function renderSlamMap2D(
   anchors: AnchorPinSnapshot[],
   options: MapRenderOptions,
   edges?: readonly EdgeSegment2D[],
+  observations: readonly THREE.Vector3[] = [],
 ) {
   ctx.clearRect(0, 0, w, h);
 
@@ -62,6 +63,7 @@ export function renderSlamMap2D(
       for (const pt of p.worldPolygon) expand(pt.x, pt.z);
     }
     for (const pt of trail) expand(pt.x, pt.z);
+    for (const pt of observations) expand(pt.x, pt.z);
     for (const a of anchors) expand(a.position.x, a.position.z);
     if (edges) {
       for (const e of edges) {
@@ -70,6 +72,7 @@ export function renderSlamMap2D(
       }
     }
     if (t.originPosition) expand(t.originPosition.x, t.originPosition.z);
+    expand(t.cameraPosition.x, t.cameraPosition.z);
 
     if (Number.isFinite(minX)) {
       centerX = (minX + maxX) * 0.5;
@@ -82,10 +85,9 @@ export function renderSlamMap2D(
       centerZ = 0;
       pxPerMeter = Math.min(w, h) / 7.2;
     }
-  } else if (headingUp) {
+  } else {
     centerX = t.cameraPosition.x;
     centerZ = t.cameraPosition.z;
-    pxPerMeter = Math.min(w, h) / 6.2;
   }
 
   // Forward direction in map XZ
@@ -107,26 +109,30 @@ export function renderSlamMap2D(
   // 1m metric reference grid
   ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)';
   ctx.lineWidth = 1;
-  const gridRange = 6;
-  const startGridX = Math.floor(centerX) - gridRange;
-  const endGridX = Math.ceil(centerX) + gridRange;
-  const startGridZ = Math.floor(centerZ) - gridRange;
-  const endGridZ = Math.ceil(centerZ) + gridRange;
+  const gridRange = Math.hypot(w, h) / (2 * pxPerMeter);
+  const gridStep = Math.max(1, 10 ** Math.ceil(Math.log10(gridRange / 20)));
+  const startGridX = Math.floor((centerX - gridRange) / gridStep) * gridStep;
+  const endGridX = centerX + gridRange;
+  const startGridZ = Math.floor((centerZ - gridRange) / gridStep) * gridStep;
+  const endGridZ = centerZ + gridRange;
 
-  for (let gx = startGridX; gx <= endGridX; gx++) {
+  for (let gx = startGridX; gx <= endGridX; gx += gridStep) {
     const px = wxToX(gx);
     ctx.beginPath();
     ctx.moveTo(px, wzToY(startGridZ));
     ctx.lineTo(px, wzToY(endGridZ));
     ctx.stroke();
   }
-  for (let gz = startGridZ; gz <= endGridZ; gz++) {
+  for (let gz = startGridZ; gz <= endGridZ; gz += gridStep) {
     const py = wzToY(gz);
     ctx.beginPath();
     ctx.moveTo(wxToX(startGridX), py);
     ctx.lineTo(wxToX(endGridX), py);
     ctx.stroke();
   }
+
+  ctx.fillStyle = 'rgba(125, 211, 252, 0.65)';
+  for (const point of observations) ctx.fillRect(wxToX(point.x), wzToY(point.z), 2, 2);
 
   // Draw planes sorted: floor -> tables/benches -> vertical walls
   const sorted = planes.slice().sort((a, b) => {
