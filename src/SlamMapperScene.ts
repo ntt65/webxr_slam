@@ -46,6 +46,7 @@ export class SlamMapperScene extends xb.Script {
   private readonly surfaceObservations = new SurfaceObservationMapper();
   private readonly checkpoint = new ScanSessionCheckpoint();
   private supplementalScanEnabled = true;
+  private depthProcessingMs = 0;
   private slamMapper?: ProgressiveSlamMapper;
   private edgeExtractor?: PlaneIntersectionEdgeExtractor;
   private pathTrail?: PathTrailVisualizer;
@@ -69,6 +70,14 @@ export class SlamMapperScene extends xb.Script {
   private recordingGeneration = 0;
   private recordingReferenceSpace?: XRReferenceSpace;
   private readonly onRecordingReset = (event: XRReferenceSpaceEvent) => {
+    if (!event.transform) {
+      const locked = this.slamMapper?.isMapLocked() ?? false;
+      this.slamMapper?.resetMap();
+      this.slamMapper?.setMapLocked(locked);
+      this.edgeExtractor?.reset();
+      this.pathTrail?.reset();
+      this.depthProcessingMs = 0;
+    }
     this.scanRecorder?.recordEvent('reference-space-reset', {
       transform: event.transform ? Array.from(event.transform.matrix) : null,
     });
@@ -229,7 +238,10 @@ export class SlamMapperScene extends xb.Script {
         onSupplementalScanChange: (enabled) => {
           this.supplementalScanEnabled = enabled;
           const session = xb.core.renderer.xr?.getSession?.();
-          if (!enabled) this.surfaceObservations.detach();
+          if (!enabled) {
+            this.surfaceObservations.detach();
+            this.slamMapper?.clearDepth();
+          }
           else if (session && this.mode === 'webxr') void this.surfaceObservations.attachSession(session);
           this.scanRecorder?.recordEvent('supplemental-mode', { enabled });
         },
@@ -346,6 +358,7 @@ export class SlamMapperScene extends xb.Script {
 
     this.slamMapper?.resetMap();
     this.surfaceObservations.reset();
+    this.depthProcessingMs = 0;
     this.edgeExtractor?.reset();
     if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
     this.pathTrail?.reset();
@@ -754,6 +767,11 @@ export class SlamMapperScene extends xb.Script {
     // 1. Motion analysis, fast-turn gating & Origin Anchor drift compensation
     const frame = xb.core.currentFrame;
     const referenceSpace = xb.core.renderer.xr.getReferenceSpace?.() ?? null;
+    if (referenceSpace && referenceSpace !== this.recordingReferenceSpace) {
+      this.recordingReferenceSpace?.removeEventListener('reset', this.onRecordingReset);
+      this.recordingReferenceSpace = referenceSpace;
+      referenceSpace.addEventListener('reset', this.onRecordingReset);
+    }
     if (this.mode === 'webxr' && referenceSpace) this.driftRelocalizer?.attachReferenceSpace(referenceSpace);
     if (frame && referenceSpace && this.slamMapper && this.checkpoint.waiting) {
       const resumed = this.checkpoint.restore(frame, referenceSpace);
@@ -814,19 +832,18 @@ export class SlamMapperScene extends xb.Script {
     // 5. Animate Anchor Pins & Distance Labels
     this.anchorManager?.updateAnchors(dt, camera);
     if (frame && referenceSpace && this.supplementalScanEnabled && !this.checkpoint.waiting && !this.slamMapper?.isMapLocked() && !this.lastMotion.fastTurningGated) {
-      const observation = this.surfaceObservations.sample(frame, referenceSpace, this.mapRoot.matrixWorld, Boolean(this.scanRecorder));
-      if (observation) this.scanRecorder?.recordEvent('supplemental-samples', observation);
+      const observation = this.surfaceObservations.sample(frame, referenceSpace, this.mapRoot.matrixWorld);
+      if (observation) {
+        const native = this.slamMapper?.updateDepth(observation.grids, observation.timeMs);
+        this.depthProcessingMs = performance.now() - observation.timeMs;
+        this.scanRecorder?.recordDepthSample(observation, native);
+      }
     }
     if (frame && referenceSpace && this.slamMapper) {
       this.checkpoint.save(frame, referenceSpace, this.mapRoot.matrixWorld, () => this.slamMapper?.checkpointPlanes() ?? []);
     }
 
     if (this.scanRecorder) {
-      if (referenceSpace && referenceSpace !== this.recordingReferenceSpace) {
-        this.recordingReferenceSpace?.removeEventListener('reset', this.onRecordingReset);
-        this.recordingReferenceSpace = referenceSpace;
-        referenceSpace.addEventListener('reset', this.onRecordingReset);
-      }
       if (!this.checkpoint.waiting) this.scanRecorder.captureFrame(
         xb.core.currentFrame,
         referenceSpace,
@@ -846,6 +863,8 @@ export class SlamMapperScene extends xb.Script {
   private buildTelemetry(camera: THREE.Camera): SlamTelemetry {
     const session = xb.core.renderer.xr?.getSession?.() as (XRSession & { enabledFeatures?: readonly string[] }) | null | undefined;
     const features = session?.enabledFeatures;
+    const projection = session && xb.core.renderer.xr.getCamera().cameras[0]?.projectionMatrix.elements;
+    const horizontalFov = projection && projection[0] > 0 ? Math.atan((1 + projection[8]) / projection[0]) + Math.atan((1 - projection[8]) / projection[0]) : undefined;
     const featureStatus = this.checkpoint.waiting ? '이전 지도 앵커 찾는 중' : this.mode !== 'webxr' ? '시뮬레이터' : features
       ? [['plane-detection', '평면'], ['mesh-detection', '메시'], ['depth-sensing', '깊이'], ['hit-test', '히트 테스트']]
         .filter(([feature]) => features.includes(feature)).map(([, label]) => label).join(' · ') || '관측 기능 미허용'
@@ -901,11 +920,13 @@ export class SlamMapperScene extends xb.Script {
       lastDriftErrorDeg: reloc.lastErrorDeg,
       webxrSupported: this.webxrSupported,
       supplementalScanEnabled: this.supplementalScanEnabled,
+      horizontalFov,
+      coverage: this.slamMapper?.getCoverage(),
       scanDiagnostics: {
         featureStatus,
         ...(this.slamMapper?.getObservationCounts() ?? { meshCount: 0, retainedPlanes: 0 }),
-        surfacePoints: this.surfaceObservations.count,
-        depthTriangles: this.surfaceObservations.triangleCount,
+        surfacePoints: this.slamMapper?.depthFusion.count ?? 0,
+        depthProcessingMs: this.depthProcessingMs,
       },
     };
   }

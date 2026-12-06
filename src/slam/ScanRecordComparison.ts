@@ -1,3 +1,4 @@
+import type { SlamPlaneSnapshot } from '../types.ts';
 import { ProgressiveSlamMapper, type WebXRPlaneLike } from './ProgressiveSlamMapper.ts';
 import type { ScanRecordReplay } from './ScanRecordReplay.ts';
 
@@ -6,16 +7,16 @@ export async function compareScanRecord(replay: ScanRecordReplay, signal: AbortS
   const reference = {} as XRReferenceSpace;
   const handles = new Map<number, WebXRPlaneLike>();
   const poses = new Map<XRSpace, number[]>();
-  const results: Array<{ planeCount: number; areaM2: number }> = [];
+  const results: Array<{ planeCount: number; areaM2: number; depth?: SlamPlaneSnapshot[]; summaryOnly?: boolean }> = [];
   let epoch = -1;
   mapper.matrixAutoUpdate = false;
   try {
     for (const [index, frame] of replay.frames.entries()) {
       signal.throwIfAborted();
-      if (frame.epoch !== epoch) {
+      if (frame.nativeEpoch !== epoch) {
         mapper.resetMap();
         handles.clear();
-        epoch = frame.epoch;
+        epoch = frame.nativeEpoch;
       }
       mapper.matrix.fromArray(frame.mapTransform);
       if (frame.checkpointPlanes) mapper.restoreCheckpointPlanes(frame.checkpointPlanes);
@@ -44,8 +45,18 @@ export async function compareScanRecord(replay: ScanRecordReplay, signal: AbortS
           return matrix ? { transform: { matrix } } : null;
         },
       }, reference);
+      for (const sample of frame.depthInputs) {
+        if (!sample) mapper.clearDepth();
+        else {
+          // These inputs already passed the live lock and tracking gates at acquisition time.
+          mapper.setMapLocked(false);
+          mapper.updateDepth(sample.grids, sample.timeMs, sample.native);
+        }
+      }
+      mapper.setMapLocked(frame.mapLocked);
       const stats = mapper.getAggregateStats();
-      results.push({ planeCount: stats.planeCount, areaM2: stats.totalAreaM2 });
+      const depth = mapper.getDepthSnapshots();
+      results.push({ planeCount: stats.planeCount, areaM2: stats.totalAreaM2, ...(depth.length ? { depth } : {}), ...(!frame.depthComplete ? { summaryOnly: true } : {}) });
       if (index % 20 === 19) await new Promise<void>(resolve => setTimeout(resolve, 0));
     }
     return results;

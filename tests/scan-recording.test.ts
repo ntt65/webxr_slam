@@ -91,10 +91,26 @@ describe('persistent scan recordings', () => {
     expect(replay.snapshotAt(120).planes[0].worldPolygon[1].x).toBe(1);
     expect(replay.snapshotAt(0).rawAreaM2).toBe(1);
 
+    expect(file.schemaVersion).toBe(2);
+    expect(new ScanRecordReplay(JSON.stringify({ ...file, schemaVersion: 1 })).frames).toHaveLength(3);
     frames[1].raw.planes[0].revision = 999;
     expect(() => new ScanRecordReplay(JSON.stringify(file))).toThrow('지오메트리 버전');
-    file.schemaVersion = 2;
+    file.schemaVersion = 3;
     expect(() => new ScanRecordReplay(JSON.stringify(file))).toThrow('기록 버전');
+  });
+
+  it('records the grid actually used, its pose and the observation phase in v2', async () => {
+    const recorder = new ScanRecorder('webxr', undefined, vi.fn());
+    const { frame } = observationFrame();
+    const grid = { width: 2, height: 2, projection: identity, view: identity, map: identity,
+      sampleOffset: [0.25, 0.75] as [number, number], millimeters: [0, 1000, 1100, 1200] };
+    recorder.recordDepthSample({ timeMs: 125, grids: [grid], hits: [] }, []);
+    recorder.captureFrame(frame, referenceSpace, telemetry, identity);
+    await recorder.finish();
+    const [record] = await listScanRecords();
+    const replay = new ScanRecordReplay(await (await exportScanRecord(record.id)).text());
+    expect(replay.schemaVersion).toBe(2);
+    expect(replay.frames[0].depthInputs[0]?.grids[0]).toEqual(grid);
   });
 
   it('keeps overlapping session writes isolated', async () => {

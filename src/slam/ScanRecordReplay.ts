@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { EdgeSegment2D, SlamPlaneSnapshot, SlamTelemetry } from '../types.ts';
+import type { DepthGrid } from './DepthSurfaceFusion.ts';
 import type { StoredSlamPlane } from './ProgressiveSlamMapper.ts';
 import { validCheckpointPlanes } from './ScanSessionCheckpoint.ts';
 
@@ -36,6 +37,12 @@ interface ReplayFrame {
   planeApiAvailable: boolean;
   checkpointPlanes?: StoredSlamPlane[];
   frameIntervalMs: number | null;
+  depthInputs: ({ timeMs: number; grids: DepthGrid[]; native: { version: number; planes: SlamPlaneSnapshot[] } } | null)[];
+  depthComplete: boolean;
+  nativeEpoch: number;
+  coverage?: SlamTelemetry['coverage'];
+  medianFps: number | null;
+  firstWallMs?: number;
   observationStart: number;
   observationEnd: number;
 }
@@ -110,8 +117,46 @@ function polygonArea(polygon: number[][]): number {
   return Math.abs(area) / 2;
 }
 
+function readDepthGrid(value: unknown): DepthGrid {
+  const grid = object(value);
+  const width = integer(grid.width), height = integer(grid.height);
+  if (width < 2 || height < 2 || width > 64 || height > 64) throw new Error('깊이 격자 크기가 올바르지 않습니다.');
+  const millimeters = numbers(grid.millimeters, width * height);
+  if (millimeters.some(mm => !Number.isInteger(mm) || (mm !== 0 && (mm < 250 || mm > 8000)))) {
+    throw new Error('기록의 깊이 값이 유효하지 않습니다.');
+  }
+  const projection = numbers(grid.projection, 16);
+  if (Math.abs(new THREE.Matrix4().fromArray(projection).determinant()) < 1e-10) throw new Error('깊이 투영 행렬이 유효하지 않습니다.');
+  const offsets = grid.sampleOffset === undefined ? [0.5, 0.5] : numbers(grid.sampleOffset, 2);
+  const sampleOffset: [number, number] = [number(offsets[0], 0, 1), number(offsets[1], 0, 1)];
+  return { width, height, sampleOffset, millimeters, projection, view: transform(grid.view), map: transform(grid.map) };
+}
+
+function readMasks(value: unknown): SlamPlaneSnapshot[] {
+  return array(value, 4096).map((entry, index) => {
+    const mask = object(entry);
+    const orientation = mask.orientation;
+    const category = mask.category;
+    if ((orientation !== 'vertical' && orientation !== 'horizontal') || typeof category !== 'string' ||
+        !['wall', 'floor', 'table', 'shelf', 'step', 'bench', 'ceiling', 'horizontal'].includes(category)) throw new Error('깊이 입력의 평면 분류가 유효하지 않습니다.');
+    const worldPolygon = array(mask.polygon, 50000).map(point => new THREE.Vector3().fromArray(numbers(point, 3)));
+    if (worldPolygon.length < 3) throw new Error('평면 경계의 점이 부족합니다.');
+    return { id: String(index), category: category as SlamPlaneSnapshot['category'], orientation, worldPolygon,
+      label: '', confidence: 1, locked: true, areaM2: 0 };
+  });
+}
+
+function readCoverage(value: unknown): SlamTelemetry['coverage'] {
+  if (value == null) return;
+  const c = object(value);
+  return { nativeFloor: number(c.nativeFloor, 0), addedFloor: number(c.addedFloor, 0),
+    nativeWall: number(c.nativeWall, 0), addedWall: number(c.addedWall, 0), addedHorizontal: number(c.addedHorizontal, 0) };
+}
+
 /** Restores recorded native observations without retaining XR objects or GPU resources. */
 export class ScanRecordReplay {
+  readonly schemaVersion: 1 | 2;
+  depthInputEndMs?: number;
   readonly frames: readonly ReplayFrame[];
   readonly problemTimes: readonly number[];
   readonly durationMs: number;
@@ -131,7 +176,8 @@ export class ScanRecordReplay {
       throw new Error('스캔 기록 JSON을 읽을 수 없습니다.');
     }
     const file = object(parsed);
-    if (file.schemaVersion !== 1) throw new Error('지원하는 스캔 기록 버전은 1입니다.');
+    if (file.schemaVersion !== 1 && file.schemaVersion !== 2) throw new Error('지원하지 않는 스캔 기록 버전입니다.');
+    this.schemaVersion = file.schemaVersion;
     const convention = object(file.coordinateConvention);
     if (convention.unit !== 'meter' || convention.matrixOrder !== 'column-major' ||
         convention.nativeSpace !== 'xr-reference' || convention.mappedSpace !== 'MapRoot') {
@@ -149,6 +195,9 @@ export class ScanRecordReplay {
     const problemTimes: number[] = [];
     let elapsedMs = 0;
     let epoch = 0;
+    let nativeEpoch = 0;
+    let masks = { version: 0, planes: [] as SlamPlaneSnapshot[] };
+    let depthInputs: ReplayFrame['depthInputs'] = [];
     let entryCount = 0;
     let checkpointPlanes: StoredSlamPlane[] | undefined;
     let observationStart = 0;
@@ -164,11 +213,23 @@ export class ScanRecordReplay {
           const name = optionalText(entry.name);
           if (name === 'problem-marker') problemTimes.push(elapsedMs);
           if (name === 'reference-space-reset' || name === 'map-reset') epoch++;
+          const unknownReset = name === 'reference-space-reset' && !object(entry.detail ?? {}).transform;
+          if (name === 'map-reset' || unknownReset || (name === 'reference-space-reset' && this.schemaVersion === 1)) nativeEpoch++;
+          if (this.schemaVersion === 2) {
+            if (name === 'depth-input-end') this.depthInputEndMs = elapsedMs;
+            if (name === 'depth-input' && this.depthInputEndMs === undefined) {
+              const detail = object(entry.detail);
+              if (detail.native !== undefined) masks = { version: masks.version + 1, planes: readMasks(detail.native) };
+              depthInputs.push({ timeMs: number(detail.timeMs, 0, Number.MAX_SAFE_INTEGER), grids: array(detail.grids, 4).map(readDepthGrid), native: masks });
+            }
+            if (name === 'map-reset' || unknownReset ||
+                (name === 'supplemental-mode' && object(entry.detail).enabled === false)) depthInputs = [null];
+          }
           if (name === 'checkpoint-restored' && entry.detail) {
             const planes = object(entry.detail).planes;
             if (validCheckpointPlanes(planes)) checkpointPlanes = planes;
           }
-          if (name === 'map-reset') {
+          if (name === 'map-reset' || (unknownReset && this.schemaVersion === 2)) {
             checkpointPlanes = undefined;
             observationStart = this.supplementalPoints.length;
           }
@@ -243,9 +304,14 @@ export class ScanRecordReplay {
           planeApiAvailable: raw.planeApiAvailable === true,
           checkpointPlanes,
           frameIntervalMs: entry.frameIntervalMs == null ? null : number(entry.frameIntervalMs, 0),
+          depthInputs, nativeEpoch, depthComplete: this.depthInputEndMs === undefined,
+          medianFps: mapped.medianFps == null ? null : number(mapped.medianFps, 0),
+          coverage: readCoverage(mapped.coverage),
+          firstWallMs: mapped.firstWallMs == null ? undefined : number(mapped.firstWallMs, 0),
           observationStart,
           observationEnd: this.supplementalPoints.length,
         });
+        depthInputs = [];
         checkpointPlanes = undefined;
       }
     }
@@ -275,7 +341,8 @@ export class ScanRecordReplay {
     return {
       areaM2: frame.mappedAreaM2,
       supplementalPoints: (frame.observationEnd - frame.observationStart) / 3,
-      sampledFps: elapsed > 0 ? intervals.length * 1000 / elapsed : null,
+      sampledFps: this.schemaVersion === 2 ? frame.medianFps : elapsed > 0 ? intervals.length * 1000 / elapsed : null,
+      coverage: frame.coverage,
     };
   }
 
@@ -299,7 +366,7 @@ export class ScanRecordReplay {
         continue;
       }
       const matrix = new THREE.Matrix4().multiplyMatrices(inverseMap, new THREE.Matrix4().fromArray(plane.pose));
-      const vertical = plane.orientation === 'vertical';
+      const vertical = plane.orientation === 'vertical' || (!plane.orientation && Math.abs(new THREE.Vector3(0, 1, 0).transformDirection(matrix).y) < 0.26);
       // Keep the map renderer's pairwise wall projection bounded for imported files.
       const stride = vertical ? Math.max(1, Math.ceil(plane.polygon.length / 128)) : 1;
       planes.push({

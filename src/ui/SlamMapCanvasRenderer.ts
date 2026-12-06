@@ -145,21 +145,14 @@ export function renderSlamMap2D(
     if (p.worldPolygon.length < 2) continue;
 
     if (p.orientation === 'vertical') {
-      let minP = p.worldPolygon[0];
-      let maxP = p.worldPolygon[0];
-      let maxDistSq = -1;
-      for (let i = 0; i < p.worldPolygon.length; i++) {
-        for (let j = i + 1; j < p.worldPolygon.length; j++) {
-          const dx = p.worldPolygon[i].x - p.worldPolygon[j].x;
-          const dz = p.worldPolygon[i].z - p.worldPolygon[j].z;
-          const d2 = dx * dx + dz * dz;
-          if (d2 > maxDistSq) {
-            maxDistSq = d2;
-            minP = p.worldPolygon[i];
-            maxP = p.worldPolygon[j];
-          }
-        }
+      let xMin = p.worldPolygon[0], xMax = xMin, zMin = xMin, zMax = xMin;
+      for (const pt of p.worldPolygon) {
+        if (pt.x < xMin.x) xMin = pt;
+        if (pt.x > xMax.x) xMax = pt;
+        if (pt.z < zMin.z) zMin = pt;
+        if (pt.z > zMax.z) zMax = pt;
       }
+      const [minP, maxP] = xMax.x - xMin.x >= zMax.z - zMin.z ? [xMin, xMax] : [zMin, zMax];
       ctx.strokeStyle = p.locked ? '#38bdf8' : 'rgba(56, 189, 248, 0.72)';
       ctx.lineWidth = p.locked ? 3.2 : 2.2;
       ctx.beginPath();
@@ -189,6 +182,13 @@ export function renderSlamMap2D(
         else ctx.lineTo(mx, my);
       });
       ctx.closePath();
+      for (const hole of p.holes ?? []) {
+        hole.forEach((pt, i) => {
+          if (!i) ctx.moveTo(wxToX(pt.x), wzToY(pt.z));
+          else ctx.lineTo(wxToX(pt.x), wzToY(pt.z));
+        });
+        ctx.closePath();
+      }
       ctx.stroke();
     }
   }
@@ -277,7 +277,7 @@ export function renderSlamMap2D(
     const camY = wzToY(t.cameraPosition.z);
 
     if (options.showFovCone !== false) {
-      const halfConeRad = THREE.MathUtils.degToRad(68 * 0.5);
+      const halfConeRad = (t.horizontalFov ?? THREE.MathUtils.degToRad(68)) * 0.5;
       const coneLen = Math.min(54, pxPerMeter * 1.45);
       ctx.fillStyle = t.fastTurningGated
         ? 'rgba(245, 158, 11, 0.16)'

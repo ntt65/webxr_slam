@@ -1,49 +1,19 @@
 import * as THREE from 'three';
+import type { DepthGrid } from './DepthSurfaceFusion.ts';
 
-const MAX_POINTS = 30_000;
-const CELL_SIZE = 0.08;
-const MAX_TRIANGLES = 20_000;
-const GRID_WIDTH = 16;
-const GRID_HEIGHT = 12;
-
-export function canJoinDepthTriangle(a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, maxEdge: number): boolean {
-  const limit = maxEdge * maxEdge;
-  return a.distanceToSquared(b) <= limit && b.distanceToSquared(c) <= limit && c.distanceToSquared(a) <= limit &&
-    b.clone().sub(a).cross(c.clone().sub(a)).lengthSq() > 1e-8;
+export interface SurfaceSample {
+  timeMs: number;
+  grids: DepthGrid[];
+  hits: number[];
+  depthError?: string;
 }
 
-export class SurfaceObservationMapper extends THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial> {
-  private readonly cells = new Set<string>();
-  private readonly positions = new Float32Array(MAX_POINTS * 3);
-  private readonly attribute = new THREE.BufferAttribute(this.positions, 3).setUsage(THREE.DynamicDrawUsage);
-  private readonly point = new THREE.Vector3();
-  private readonly inverseProjection = new THREE.Matrix4();
-  private readonly viewToMap = new THREE.Matrix4();
-  private readonly inverseMap = new THREE.Matrix4();
-  private readonly viewTransform = new THREE.Matrix4();
-  private readonly depthGrid = Array.from({ length: GRID_WIDTH * GRID_HEIGHT }, () => new THREE.Vector3());
-  private readonly depths = new Float32Array(GRID_WIDTH * GRID_HEIGHT);
-  private readonly trianglePositions = new Float32Array(MAX_TRIANGLES * 9);
-  private readonly triangleAttribute = new THREE.BufferAttribute(this.trianglePositions, 3).setUsage(THREE.DynamicDrawUsage);
-  private readonly surfaceMesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
-    color: 0x38bdf8, opacity: 0.22, transparent: true, depthWrite: false, side: THREE.DoubleSide,
-  }));
-  private readonly triangles = new Set<string>();
+export class SurfaceObservationMapper {
   private session?: XRSession;
   private sources: XRHitTestSource[] = [];
   private lastSample = -Infinity;
-  private depthFailed = false;
-
-  constructor() {
-    super(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0x7dd3fc, size: 0.025 }));
-    this.geometry.setAttribute('position', this.attribute);
-    this.geometry.setDrawRange(0, 0);
-    this.frustumCulled = false;
-    this.surfaceMesh.geometry.setAttribute('position', this.triangleAttribute);
-    this.surfaceMesh.geometry.setDrawRange(0, 0);
-    this.surfaceMesh.frustumCulled = false;
-    this.add(this.surfaceMesh);
-  }
+  private retryDepthAt = 0;
+  private phase = 0;
 
   async attachSession(session: XRSession) {
     this.detach();
@@ -77,125 +47,68 @@ export class SurfaceObservationMapper extends THREE.Points<THREE.BufferGeometry,
     this.session = undefined;
     for (const source of this.sources) this.cancel(source);
     this.sources = [];
-    this.depthFailed = false;
+    this.retryDepthAt = 0;
   }
 
-  get count() { return this.cells.size; }
-  get triangleCount() { return this.triangles.size; }
-
-  private addSample(point: THREE.Vector3) {
-    if (!Number.isFinite(point.x + point.y + point.z) || this.count >= MAX_POINTS) return;
-    const key = [point.x, point.y, point.z].map(value => Math.floor(value / CELL_SIZE)).join(',');
-    if (this.cells.has(key)) return;
-    point.toArray(this.positions, this.count * 3);
-    this.cells.add(key);
-  }
-
-  private addDepthTriangle(a: number, b: number, c: number) {
-    if (this.triangleCount >= MAX_TRIANGLES) return;
-    const nearest = Math.min(this.depths[a], this.depths[b], this.depths[c]);
-    const farthest = Math.max(this.depths[a], this.depths[b], this.depths[c]);
-    if (nearest <= 0 || farthest - nearest > 0.06 + 0.07 * nearest) return;
-    const vertices = [this.depthGrid[a], this.depthGrid[b], this.depthGrid[c]];
-    if (!canJoinDepthTriangle(vertices[0], vertices[1], vertices[2], 0.05 + 0.18 * nearest)) return;
-    const key = vertices.map(point => [point.x, point.y, point.z].map(value => Math.floor(value / CELL_SIZE)).join(','))
-      .sort().join('|');
-    if (this.triangles.has(key)) return;
-    vertices.forEach((point, index) => point.toArray(this.trianglePositions, this.triangleCount * 9 + index * 3));
-    this.triangles.add(key);
-  }
-
-  sample(frame: XRFrame, space: XRReferenceSpace, mapTransform: THREE.Matrix4, capture = false) {
-    const now = performance.now();
-    if (!this.session || frame.session !== this.session || now - this.lastSample < 125 ||
-        (this.count >= MAX_POINTS && this.triangleCount >= MAX_TRIANGLES)) return;
-    this.lastSample = now;
+  sample(frame: XRFrame, space: XRReferenceSpace, map: THREE.Matrix4): SurfaceSample | undefined {
+    const timeMs = performance.now();
+    if (frame.session !== this.session || !this.session || timeMs - this.lastSample < 125) return;
+    this.lastSample = timeMs;
     const viewer = frame.getViewerPose(space);
     if (!viewer || viewer.emulatedPosition) return;
-    const before = this.count;
-    const trianglesBefore = this.triangleCount;
-    this.inverseMap.copy(mapTransform).invert();
-    let hasDepth = false;
-    if (!this.depthFailed && typeof frame.getDepthInformation === 'function') {
+    const sampleOffset: [number, number] = [this.phase % 2 ? 0.75 : 0.25, this.phase >= 2 ? 0.75 : 0.25];
+    this.phase = (this.phase + 1) % 4;
+    const sample: SurfaceSample = { timeMs, grids: [], hits: [] };
+    if (timeMs >= this.retryDepthAt && typeof frame.getDepthInformation === 'function') {
       try {
         for (const view of viewer.views) {
           const depth = frame.getDepthInformation(view);
           if (!depth) continue;
-          this.inverseProjection.fromArray(view.projectionMatrix).invert();
-          this.viewToMap.multiplyMatrices(this.inverseMap, this.viewTransform.fromArray(view.transform.matrix));
-          this.depths.fill(0);
-          for (let row = 0; row < GRID_HEIGHT; row++) {
-            for (let col = 0; col < GRID_WIDTH; col++) {
-              const u = (col + 0.5) / GRID_WIDTH;
-              const v = (row + 0.5) / GRID_HEIGHT;
-              const meters = depth.getDepthInMeters(u, v);
-              if (!Number.isFinite(meters) || meters < 0.25 || meters > 8) continue;
-              this.point.set(2 * u - 1, 1 - 2 * v, 0).applyMatrix4(this.inverseProjection);
-              if (this.point.z >= -1e-6) continue;
-              this.point.multiplyScalar(meters / -this.point.z).applyMatrix4(this.viewToMap);
-              const index = row * GRID_WIDTH + col;
-              this.depths[index] = meters;
-              this.depthGrid[index].copy(this.point);
-              this.addSample(this.point);
-              hasDepth = true;
+          const projection = Array.from(view.projectionMatrix);
+          // Estimate spacing for the farther visible surfaces, within the CPU sample budget.
+          const probes = [[0.25, 0.25], [0.75, 0.25], [0.5, 0.5], [0.25, 0.75], [0.75, 0.75]]
+            .map(([u, v]) => depth.getDepthInMeters(u, v)).filter(d => d >= 0.25 && d <= 8).sort((a, b) => a - b);
+          const range = Math.max(3, probes[Math.floor(probes.length * 0.75)] ?? 3);
+          const axisSize = (scale: number, pixels: number) => Math.max(2, Math.min(64, pixels,
+            Math.ceil(2 * range / (Math.abs(scale) * 0.08))));
+          const width = axisSize(projection[0], depth.width);
+          const height = axisSize(projection[5], depth.height);
+          const millimeters: number[] = [];
+          let valid = false;
+          for (let y = 0; y < height; y++) {
+            for (let x = 0; x < width; x++) {
+              const meters = depth.getDepthInMeters((x + sampleOffset[0]) / width, (y + sampleOffset[1]) / height);
+              const mm = meters >= 0.25 && meters <= 8 ? Math.round(meters * 1000) : 0;
+              millimeters.push(mm);
+              valid ||= mm > 0;
             }
           }
-          for (let row = 0; row < GRID_HEIGHT - 1; row++) {
-            for (let col = 0; col < GRID_WIDTH - 1; col++) {
-              const top = row * GRID_WIDTH + col;
-              const bottom = top + GRID_WIDTH;
-              this.addDepthTriangle(top, top + 1, bottom);
-              this.addDepthTriangle(top + 1, bottom + 1, bottom);
-            }
-          }
+          if (valid) sample.grids.push({ width, height, sampleOffset, projection, view: Array.from(view.transform.matrix), map: map.toArray(), millimeters });
         }
-      } catch {
-        this.depthFailed = true;
+      } catch (error) {
+        this.retryDepthAt = timeMs + 1000;
+        sample.depthError = error instanceof Error ? error.name : 'depth-read-error';
       }
     }
-    if (!hasDepth) {
+    if (!sample.grids.length) {
+      const inverse = map.clone().invert();
       for (const source of this.sources) {
         try {
-          const point = frame.getHitTestResults(source)[0]?.getPose(space)?.transform.position;
-          if (point) this.addSample(this.point.set(point.x, point.y, point.z).applyMatrix4(this.inverseMap));
-        } catch { /* An ended session can invalidate a pending source. */ }
+          const hit = frame.getHitTestResults(source)[0]?.getPose(space)?.transform.position;
+          if (!hit) continue;
+          const point = new THREE.Vector3(hit.x, hit.y, hit.z).applyMatrix4(inverse);
+          sample.hits.push(Math.round(point.x * 1000), Math.round(point.y * 1000), Math.round(point.z * 1000));
+        } catch { /* Session teardown can invalidate the source. */ }
       }
     }
-    if (this.count !== before) {
-      this.attribute.addUpdateRange(before * 3, (this.count - before) * 3);
-      this.attribute.needsUpdate = true;
-      this.geometry.setDrawRange(0, this.count);
-    }
-    if (this.triangleCount !== trianglesBefore) {
-      this.triangleAttribute.addUpdateRange(trianglesBefore * 9, (this.triangleCount - trianglesBefore) * 9);
-      this.triangleAttribute.needsUpdate = true;
-      this.surfaceMesh.geometry.setDrawRange(0, this.triangleCount * 3);
-    }
-    if (capture) {
-      return {
-        source: hasDepth ? 'depth' : 'hit-test',
-        millimeters: Array.from(this.positions.subarray(before * 3, this.count * 3), value => Math.round(value * 1000)),
-        trianglesAdded: this.triangleCount - trianglesBefore,
-        processingMs: performance.now() - now,
-      };
-    }
+    return sample;
   }
 
   reset() {
-    this.cells.clear();
-    this.attribute.clearUpdateRanges();
-    this.geometry.setDrawRange(0, 0);
-    this.triangles.clear();
-    this.triangleAttribute.clearUpdateRanges();
-    this.surfaceMesh.geometry.setDrawRange(0, 0);
     this.lastSample = -Infinity;
+    this.retryDepthAt = 0;
+    this.phase = 0;
   }
 
-  dispose() {
-    this.detach();
-    this.geometry.dispose();
-    this.material.dispose();
-    this.surfaceMesh.geometry.dispose();
-    this.surfaceMesh.material.dispose();
-  }
+  dispose() { this.detach(); }
 }

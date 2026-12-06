@@ -14,6 +14,7 @@ const PALETTES: Record<PlaneCategory, { grid: number; fill: number; outline: num
   shelf: { grid: 0xfbbf24, fill: 0x92400e, outline: 0xfde68a, hex: '#fbbf24' },
   step: { grid: 0xfb923c, fill: 0x9a3412, outline: 0xfdba74, hex: '#fb923c' },
   wall: { grid: 0x38bdf8, fill: 0x0369a1, outline: 0x7dd3fc, hex: '#38bdf8' },
+  horizontal: { grid: 0x80c9ba, fill: 0, outline: 0xb6e2d7, hex: '#80c9ba' },
   ceiling: { grid: 0x94a3b8, fill: 0x334155, outline: 0xcbd5e1, hex: '#94a3b8' },
 };
 

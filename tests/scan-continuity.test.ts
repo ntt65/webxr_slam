@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { alignCheckpoint, validCheckpointPlanes } from '../src/slam/ScanSessionCheckpoint.ts';
 import { SurfaceObservationMapper } from '../src/slam/SurfaceObservationMapper.ts';
 
@@ -13,24 +13,32 @@ it('repositions a saved map from the restored anchor pose', () => {
   expect(validCheckpointPlanes([{ matrix: originalMap.elements, category: 'wall', orientation: 'vertical', label: '벽', hull: [null, null, null] }])).toBe(false);
 });
 
-it('triangulates depth samples without connecting foreground to background', async () => {
+it('keeps depth grid neighbours and resumes after a transient CPU depth error', async () => {
   const mapper = new SurfaceObservationMapper();
   const session = {} as XRSession;
   await mapper.attachSession(session);
   const identity = new THREE.Matrix4();
   const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 20);
+  let time = 100;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => time);
+  const depth = { width: 32, height: 24, getDepthInMeters: (u: number) => u < 0.5 ? 1 : 2 };
+  const read = vi.fn().mockImplementationOnce(() => { throw new Error('depth unavailable'); }).mockReturnValue(depth);
   const frame = {
     session,
     getViewerPose: () => ({ views: [{ transform: { matrix: identity.elements }, projectionMatrix: camera.projectionMatrix.elements }] }),
-    getDepthInformation: () => ({ getDepthInMeters: (u: number) => u < 0.5 ? 1 : 2 }),
+    getDepthInformation: read,
   } as unknown as XRFrame;
   try {
-    mapper.sample(frame, {} as XRReferenceSpace, identity);
-    expect(mapper.count).toBeGreaterThan(0);
-    expect(mapper.triangleCount).toBe(308);
-    mapper.reset();
-    expect(mapper.triangleCount).toBe(0);
+    expect(mapper.sample(frame, {} as XRReferenceSpace, identity)?.depthError).toBe('Error');
+    time += 200;
+    expect(mapper.sample(frame, {} as XRReferenceSpace, identity)?.grids).toEqual([]);
+    time += 1000;
+    const grid = mapper.sample(frame, {} as XRReferenceSpace, identity)!.grids[0];
+    expect(grid.millimeters).toHaveLength(grid.width * grid.height);
+    expect(grid.millimeters[0]).toBe(1000);
+    expect(grid.millimeters[grid.width - 1]).toBe(2000);
   } finally {
+    clock.mockRestore();
     mapper.dispose();
   }
 });

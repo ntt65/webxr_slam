@@ -12,6 +12,7 @@ import type {
   SlamTrackingState,
   Vec2Point,
 } from '../types.ts';
+import { DepthSurfaceFusion, nativeAreas, type DepthGrid, type DepthPatch } from './DepthSurfaceFusion.ts';
 import type { StructuralPlaneInput } from './PlaneIntersectionEdgeExtractor.ts';
 
 export interface WebXRPlaneLike {
@@ -168,6 +169,13 @@ function buildOutlineGeometry(hull: Vec2Point[]): THREE.BufferGeometry {
  * - Exposes monotonic `topologyVersion` so plane-intersection edge extraction runs strictly once per change.
  */
 export class ProgressiveSlamMapper extends THREE.Group {
+  readonly depthFusion = new DepthSurfaceFusion();
+  private readonly depthObjects = new Map<string, { patch: DepthPatch; group: THREE.Group }>();
+  private nativeCacheVersion = -1;
+  private nativeSnapshots: SlamPlaneSnapshot[] = [];
+  private nativeArea = { total: 0, floor: 0, wall: 0 };
+  private lastDepthUpdate = -Infinity;
+
   private readonly planes = new Map<string, PlaneRecord>();
   private readonly xrPlaneMap = new Map<WebXRPlaneLike, PlaneRecord>();
   private readonly xrMeshMap = new Map<WebXRMeshLike, XrMeshEntry>();
@@ -258,11 +266,86 @@ export class ProgressiveSlamMapper extends THREE.Group {
   getObservationCounts() {
     let retainedPlanes = 0;
     for (const record of this.planes.values()) if (record.materialized && !record.tracked) retainedPlanes++;
-    return { meshCount: this.xrMeshMap.size, retainedPlanes };
+    let maxLayerRmsMeters = 0;
+    for (const { patch } of this.depthObjects.values()) maxLayerRmsMeters = Math.max(maxLayerRmsMeters, patch.layerRmsMeters);
+    return { meshCount: this.xrMeshMap.size, retainedPlanes, depthPlanes: this.depthObjects.size, maxLayerRmsMeters };
   }
 
   getCurrentHoverHit(): SlamHitResult | null {
     return this.currentHoverHit;
+  }
+
+  private cacheNative() {
+    if (this.nativeCacheVersion === this.topologyVersion) return;
+    this.nativeSnapshots = this.getNativeSnapshots();
+    this.nativeArea = nativeAreas(this.nativeSnapshots);
+    this.nativeCacheVersion = this.topologyVersion;
+  }
+
+  clearDepth() {
+    this.depthFusion.reset();
+    for (const object of this.depthObjects.values()) this.removeDepthGroup(object.group);
+    this.depthObjects.clear();
+    this.lastDepthUpdate = -Infinity;
+  }
+
+  private removeDepthGroup(group: THREE.Group) {
+    group.removeFromParent();
+    for (const child of group.children) {
+      if (child instanceof THREE.Mesh || child instanceof THREE.LineLoop) child.geometry.dispose();
+    }
+  }
+
+  updateDepth(grids: readonly DepthGrid[], timeMs: number, recorded?: { planes: SlamPlaneSnapshot[]; version: number }) {
+    if (this.mapLocked) return;
+    for (const grid of grids) this.depthFusion.ingest(grid);
+    if (timeMs - this.lastDepthUpdate < 250) return;
+    this.lastDepthUpdate = timeMs;
+    if (!recorded) this.cacheNative();
+    const native = recorded?.planes ?? this.nativeSnapshots;
+    const remaining = new Set(this.depthObjects.keys());
+    for (const patch of this.depthFusion.patches(native, recorded?.version ?? this.topologyVersion)) {
+      remaining.delete(patch.id);
+      const previous = this.depthObjects.get(patch.id);
+      if (previous?.patch === patch) continue;
+      if (previous) this.removeDepthGroup(previous.group);
+      const rings = patch.polygon.map(ring => ring.slice(0, -1).map(([x, y]) => new THREE.Vector2(x, y)));
+      const shape = new THREE.Shape(rings[0]);
+      shape.holes = rings.slice(1).map(ring => new THREE.Path(ring));
+      const group = new THREE.Group();
+      group.matrixAutoUpdate = false;
+      group.matrix.copy(patch.matrix);
+      const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), this.getSharedGridMaterial(patch.category));
+      mesh.renderOrder = 8;
+      group.add(mesh);
+      for (const ring of rings) {
+        const line = new THREE.LineLoop(buildOutlineGeometry(ring), this.getSharedOutlineMaterial(patch.category));
+        line.renderOrder = 9;
+        group.add(line);
+      }
+      this.add(group);
+      this.depthObjects.set(patch.id, { patch, group });
+    }
+    for (const id of remaining) {
+      this.removeDepthGroup(this.depthObjects.get(id)!.group);
+      this.depthObjects.delete(id);
+    }
+    return native;
+  }
+
+  getDepthSnapshots() {
+    return [...this.depthObjects.values()].map(o => o.patch);
+  }
+
+  getCoverage() {
+    this.cacheNative();
+    const coverage = { nativeFloor: this.nativeArea.floor, nativeWall: this.nativeArea.wall, addedFloor: 0, addedWall: 0, addedHorizontal: 0 };
+    for (const { patch } of this.depthObjects.values()) {
+      if (patch.category === 'wall') coverage.addedWall += patch.areaM2;
+      else if (patch.category === 'floor') coverage.addedFloor += patch.areaM2;
+      else coverage.addedHorizontal += patch.areaM2;
+    }
+    return coverage;
   }
 
   getAggregateStats(): {
@@ -277,7 +360,8 @@ export class ProgressiveSlamMapper extends THREE.Group {
     let lockedCount = 0;
     let wallCount = 0;
     let stepCount = 0;
-    let totalArea = 0;
+    this.cacheNative();
+    let totalArea = this.nativeArea.total;
     let sumConf = 0;
     for (const rec of this.planes.values()) {
       if (!rec.materialized) continue;
@@ -285,8 +369,14 @@ export class ProgressiveSlamMapper extends THREE.Group {
       if (rec.locked) lockedCount++;
       if (rec.category === 'wall') wallCount++;
       if (rec.category === 'step') stepCount++;
-      totalArea += rec.areaM2;
       sumConf += rec.confidence;
+    }
+    for (const { patch: snapshot } of this.depthObjects.values()) {
+      count++;
+      lockedCount++;
+      if (snapshot.category === 'wall') wallCount++;
+      totalArea += snapshot.areaM2;
+      sumConf += snapshot.confidence;
     }
     return {
       planeCount: count,
@@ -337,6 +427,11 @@ export class ProgressiveSlamMapper extends THREE.Group {
 
   /** Export map-space polygons for the 2D minimap and Home full-map overview */
   getPlaneSnapshots(): SlamPlaneSnapshot[] {
+    this.cacheNative();
+    return this.nativeSnapshots.concat(this.getDepthSnapshots());
+  }
+
+  private getNativeSnapshots(): SlamPlaneSnapshot[] {
     const out: SlamPlaneSnapshot[] = [];
     for (const rec of this.planes.values()) {
       if (!rec.materialized || rec.displayHull2D.length < 3) continue;
@@ -425,7 +520,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
     }
 
     // Determine authoritative SLAM status
-    const materializedCount = this.getMaterializedCount() + this.xrMeshMap.size;
+    const materializedCount = this.getMaterializedCount() + this.xrMeshMap.size + this.depthObjects.size;
     if (this.mapLocked && materializedCount > 0) {
       this.trackingState = 'Locked';
     } else if (isRecentlyRelocalized && materializedCount > 0) {
@@ -996,6 +1091,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
   }
 
   resetMap() {
+    this.clearDepth();
     for (const rec of this.planes.values()) {
       this.disposePlaneRecord(rec);
     }
