@@ -47,6 +47,9 @@ export class SlamMapperScene extends xb.Script {
   private readonly checkpoint = new ScanSessionCheckpoint();
   private supplementalScanEnabled = true;
   private depthProcessingMs = 0;
+  private depthWorkerMs = 0;
+  private depthSubmissionMs = 0;
+  private depthResultLatencyMs = 0;
   private slamMapper?: ProgressiveSlamMapper;
   private edgeExtractor?: PlaneIntersectionEdgeExtractor;
   private pathTrail?: PathTrailVisualizer;
@@ -79,7 +82,7 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail?.reset();
       this.anchorManager?.clearAll();
       this.driftRelocalizer?.reset();
-      this.depthProcessingMs = 0;
+      this.resetDepthTiming();
     }
     this.scanRecorder?.recordEvent('reference-space-reset', {
       transform: event.transform ? Array.from(event.transform.matrix) : null,
@@ -254,6 +257,7 @@ export class SlamMapperScene extends xb.Script {
           if (!enabled) {
             this.surfaceObservations.detach();
             this.slamMapper?.clearDepth();
+            this.resetDepthTiming();
           }
           else if (session && this.mode === 'webxr') void this.surfaceObservations.attachSession(session);
           this.scanRecorder?.recordEvent('supplemental-mode', { enabled });
@@ -375,7 +379,7 @@ export class SlamMapperScene extends xb.Script {
 
     this.slamMapper?.resetMap();
     this.surfaceObservations.reset();
-    this.depthProcessingMs = 0;
+    this.resetDepthTiming();
     this.edgeExtractor?.reset();
     if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
     this.pathTrail?.reset();
@@ -415,6 +419,7 @@ export class SlamMapperScene extends xb.Script {
 
     this.spatialCard?.setVisible(true);
     this.slamMapper?.resetMap();
+    this.resetDepthTiming();
     this.edgeExtractor?.reset();
     if (this.edgeExtractor) this.edgeExtractor.userData.lastSyncedVer = -1;
     this.pathTrail?.reset();
@@ -655,7 +660,15 @@ export class SlamMapperScene extends xb.Script {
     );
   }
 
+  private resetDepthTiming() {
+    this.depthProcessingMs = 0;
+    this.depthSubmissionMs = 0;
+    this.depthWorkerMs = 0;
+    this.depthResultLatencyMs = 0;
+  }
+
   private handleResetMap(refreshHome: boolean) {
+    this.resetDepthTiming();
     this.checkpoint.clear();
     this.surfaceObservations.reset();
     this.scanRecorder?.recordEvent('map-reset');
@@ -851,12 +864,22 @@ export class SlamMapperScene extends xb.Script {
 
     // 5. Animate Anchor Pins & Distance Labels
     this.anchorManager?.updateAnchors(dt, camera);
-    if (frame && referenceSpace && this.supplementalScanEnabled && !this.checkpoint.waiting && !this.slamMapper?.isMapLocked() && !this.lastMotion.fastTurningGated) {
+    const mainStart = performance.now();
+    if (this.slamMapper?.drainDepthResult()) this.depthProcessingMs = this.depthSubmissionMs + performance.now() - mainStart;
+    if (frame && referenceSpace && this.supplementalScanEnabled && !this.checkpoint.waiting && this.slamMapper?.depthSampleReady && !this.lastMotion.fastTurningGated) {
       const observation = this.surfaceObservations.sample(frame, referenceSpace, this.mapRoot.matrixWorld);
       if (observation) {
-        const native = this.slamMapper?.updateDepth(observation.grids, observation.timeMs);
-        this.depthProcessingMs = performance.now() - observation.timeMs;
-        this.scanRecorder?.recordDepthSample(observation, native);
+        const recorder = this.scanRecorder;
+        const mode = this.slamMapper.updateLiveDepth(observation.grids, observation.timeMs, recorder?.wantsDepthInput ?? false, (native, workerMs, gridsJson) => {
+          this.depthWorkerMs = workerMs;
+          this.depthResultLatencyMs = performance.now() - observation.timeMs;
+          if (recorder === this.scanRecorder) recorder?.recordDepthSample(observation, native, gridsJson);
+        }, () => {
+          this.hudOverlay?.showToast('깊이 계산이 중단되어 기기 평면으로 스캔을 계속합니다.');
+          this.scanRecorder?.recordEvent('depth-worker-error');
+        });
+        this.depthSubmissionMs = performance.now() - observation.timeMs;
+        if (mode === 'inline') this.depthProcessingMs = this.depthSubmissionMs;
       }
     }
     if (this.edgeExtractor && this.slamMapper) {
@@ -874,8 +897,9 @@ export class SlamMapperScene extends xb.Script {
       if (!this.checkpoint.waiting) this.scanRecorder.captureFrame(
         xb.core.currentFrame,
         referenceSpace,
-        this.buildTelemetry(camera),
+        () => this.buildTelemetry(camera),
         this.mapRoot.matrixWorld.elements,
+        () => this.slamMapper?.hasMappedWall() ?? false,
       );
     }
 
@@ -952,7 +976,9 @@ export class SlamMapperScene extends xb.Script {
       scanDiagnostics: {
         featureStatus,
         ...(this.slamMapper?.getObservationCounts() ?? { meshCount: 0, retainedPlanes: 0 }),
-        surfacePoints: this.slamMapper?.depthFusion.count ?? 0,
+        surfacePoints: this.slamMapper?.depthCellCount ?? 0,
+        depthWorkerMs: this.depthWorkerMs,
+        depthResultLatencyMs: this.depthResultLatencyMs,
         depthProcessingMs: this.depthProcessingMs,
       },
     };

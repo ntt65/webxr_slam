@@ -267,7 +267,7 @@ export class DepthSurfaceFusion {
     for (const layer of this.layers) layer.nativeKey = undefined;
   }
 
-  ingest(grid: DepthGrid) {
+  ingest(grid: Omit<DepthGrid, 'millimeters'> & { millimeters: ArrayLike<number> }) {
     const { width, height, millimeters } = grid;
     const [offsetX, offsetY] = grid.sampleOffset ?? [0.5, 0.5];
     const inverseProjection = new THREE.Matrix4().fromArray(grid.projection).invert();

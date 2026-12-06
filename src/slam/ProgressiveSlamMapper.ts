@@ -12,6 +12,8 @@ import type {
   SlamTrackingState,
   Vec2Point,
 } from '../types.ts';
+import { DepthWorkerClient } from './DepthWorkerClient.ts';
+import { unpackPatch } from './DepthFusionTask.ts';
 import { connectedOutlines } from './ConnectedPlaneOutlines.ts';
 import { DepthSurfaceFusion, nativeAreas, type DepthGrid, type DepthPatch } from './DepthSurfaceFusion.ts';
 import type { StructuralPlaneInput } from './PlaneIntersectionEdgeExtractor.ts';
@@ -182,6 +184,8 @@ export class ProgressiveSlamMapper extends THREE.Group {
   private combinedSnapshots: SlamPlaneSnapshot[] = [];
   private combinedVersion = -1;
   private nextOutlineUpdate = 0;
+  private readonly depthWorker = new DepthWorkerClient();
+  private workerCells?: number;
   readonly depthFusion = new DepthSurfaceFusion();
   private readonly depthObjects = new Map<string, { patch: DepthPatch; group: THREE.Group; mesh: THREE.Mesh }>();
   private nativeCacheVersion = -1;
@@ -301,6 +305,8 @@ export class ProgressiveSlamMapper extends THREE.Group {
 
   clearDepth() {
     this.clearCombinedOutlines();
+    this.depthWorker.reset();
+    this.workerCells = undefined;
     this.depthFusion.reset();
     if (this.depthObjects.size) this.depthTopologyVersion++;
     if (this.currentHoverHit && this.depthObjects.has(this.currentHoverHit.planeId)) {
@@ -362,6 +368,34 @@ export class ProgressiveSlamMapper extends THREE.Group {
     }
   }
 
+  get depthSampleReady() { return !this.mapLocked && this.depthWorker.ready; }
+  get depthCellCount() { return this.workerCells ?? this.depthFusion.count; }
+
+  drainDepthResult() {
+    return !this.mapLocked && this.depthWorker.drain();
+  }
+
+  updateLiveDepth(grids: readonly DepthGrid[], timeMs: number, recordGrids: boolean,
+    onApplied: (native: SlamPlaneSnapshot[] | undefined, workerMs: number, gridsJson?: string) => void, onError: () => void) {
+    if (!this.depthSampleReady) return 'skipped';
+    this.cacheNative();
+    const native = this.nativeSnapshots;
+    const status = this.depthWorker.submit(grids, timeMs, native, this.topologyVersion, recordGrids, reply => {
+      this.workerCells = reply.count;
+      if (reply.geometry) {
+        const changed = new Map(reply.geometry.changed.map(p => [p.id, unpackPatch(p)]));
+        const patches = reply.geometry.ids.map(id => changed.get(id) ?? this.depthObjects.get(id)!.patch);
+        this.applyDepthPatches(patches);
+      }
+      onApplied(reply.geometry ? native : undefined, reply.workerMs, reply.gridsJson);
+    }, onError);
+    if (status === 'unavailable') {
+      onApplied(this.updateDepth(grids, timeMs), 0);
+      return 'inline';
+    }
+    return status;
+  }
+
   updateDepth(grids: readonly DepthGrid[], timeMs: number, recorded?: { planes: SlamPlaneSnapshot[]; version: number }) {
     if (this.mapLocked) return;
     for (const grid of grids) this.depthFusion.ingest(grid);
@@ -369,8 +403,13 @@ export class ProgressiveSlamMapper extends THREE.Group {
     this.lastDepthUpdate = timeMs;
     if (!recorded) this.cacheNative();
     const native = recorded?.planes ?? this.nativeSnapshots;
+    this.applyDepthPatches(this.depthFusion.patches(native, recorded?.version ?? this.topologyVersion));
+    return native;
+  }
+
+  private applyDepthPatches(patches: DepthPatch[]) {
     const remaining = new Set(this.depthObjects.keys());
-    for (const patch of this.depthFusion.patches(native, recorded?.version ?? this.topologyVersion)) {
+    for (const patch of patches) {
       remaining.delete(patch.id);
       const previous = this.depthObjects.get(patch.id);
       if (previous?.patch === patch) continue;
@@ -401,7 +440,6 @@ export class ProgressiveSlamMapper extends THREE.Group {
       this.depthObjects.delete(id);
       this.depthTopologyVersion++;
     }
-    return native;
   }
 
   getDepthSnapshots() {
@@ -417,6 +455,12 @@ export class ProgressiveSlamMapper extends THREE.Group {
       else coverage.addedHorizontal += patch.areaM2;
     }
     return coverage;
+  }
+
+  hasMappedWall(): boolean {
+    for (const rec of this.planes.values()) if (rec.materialized && rec.category === 'wall') return true;
+    for (const { patch } of this.depthObjects.values()) if (patch.category === 'wall') return true;
+    return false;
   }
 
   getAggregateStats(): {
@@ -582,6 +626,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
   }
 
   detachXRSession() {
+    this.depthWorker.reset();
     this.hitTestGeneration++;
     this.hitTestSession = undefined;
     if (this.xrHitTestSource) {
