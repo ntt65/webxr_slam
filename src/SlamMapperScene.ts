@@ -121,7 +121,6 @@ export class SlamMapperScene extends xb.Script {
     // 1. Unified MapRoot Group (shifts rigidly during drift relocalization)
     this.mapRoot.name = 'SlamMapRoot';
     this.add(this.mapRoot);
-    this.mapRoot.add(this.surfaceObservations);
 
     // 2. 5-Layer Drift Relocalizer & Origin Anchor Controller
     this.driftRelocalizer = new DriftRelocalizer(this.mapRoot, (info) => {
@@ -229,7 +228,6 @@ export class SlamMapperScene extends xb.Script {
         onResetMap: () => this.handleResetMap(this.screenState !== 'scanning'),
         onSupplementalScanChange: (enabled) => {
           this.supplementalScanEnabled = enabled;
-          this.surfaceObservations.visible = enabled;
           const session = xb.core.renderer.xr?.getSession?.();
           if (!enabled) this.surfaceObservations.detach();
           else if (session && this.mode === 'webxr') void this.surfaceObservations.attachSession(session);
@@ -790,10 +788,8 @@ export class SlamMapperScene extends xb.Script {
     if (this.slamMapper && !this.checkpoint.waiting) {
       const simPlanes = this.mode === 'simulator' ? (xb.world?.planes?.get() ?? []) : undefined;
       this.slamMapper.updateSlam(
-        dt,
         camera,
         true,
-        this.lastMotion,
         this.driftRelocalizer?.isRecentlyRelocalized() ?? false,
         xb.core.currentFrame,
         simPlanes,
@@ -924,7 +920,6 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail.getTrailPoints(),
       this.anchorManager.getAnchorSnapshots(camera),
       this.edgeExtractor?.getEdgeSegments2D(),
-      [...this.slamMapper.getMeshMapPoints(), ...(this.supplementalScanEnabled ? this.surfaceObservations.mapPoints() : [])],
     );
   }
 
@@ -937,7 +932,6 @@ export class SlamMapperScene extends xb.Script {
       this.pathTrail.getTrailPoints(),
       this.anchorManager.getAnchorSnapshots(camera),
       this.edgeExtractor?.getEdgeSegments2D(),
-      [...this.slamMapper.getMeshMapPoints(), ...(this.supplementalScanEnabled ? this.surfaceObservations.mapPoints() : [])],
     );
   }
 

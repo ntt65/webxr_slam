@@ -169,11 +169,6 @@ export function renderSlamMap2D(
     } else {
       const isFloor = p.category === 'floor';
       const isStep = p.category === 'step';
-      ctx.fillStyle = isFloor
-        ? `rgba(45, 212, 191, ${0.15 + p.confidence * 0.2})`
-        : isStep
-          ? `rgba(251, 146, 60, ${0.28 + p.confidence * 0.25})`
-          : `rgba(245, 158, 11, ${0.24 + p.confidence * 0.24})`;
       ctx.strokeStyle = p.locked
         ? isFloor
           ? '#5eead4'
@@ -194,7 +189,6 @@ export function renderSlamMap2D(
         else ctx.lineTo(mx, my);
       });
       ctx.closePath();
-      ctx.fill();
       ctx.stroke();
     }
   }

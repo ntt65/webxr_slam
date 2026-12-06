@@ -12,7 +12,6 @@ import type {
   SlamTrackingState,
   Vec2Point,
 } from '../types.ts';
-import type { MotionGateSnapshot } from './DriftRelocalizer.ts';
 import type { StructuralPlaneInput } from './PlaneIntersectionEdgeExtractor.ts';
 
 export interface WebXRPlaneLike {
@@ -188,11 +187,6 @@ export class ProgressiveSlamMapper extends THREE.Group {
   private gridOpacity = 0.72;
   private mapLocked = false;
   private firstStableHitEmitted = false;
-  private elapsedTime = 0;
-
-  private scanWaveOrigin = new THREE.Vector3(0, 1.5, 0);
-  private scanWaveRadius = 0;
-  private scanWaveStrength = 0;
 
   private trackingState: SlamTrackingState = 'Searching';
 
@@ -204,13 +198,7 @@ export class ProgressiveSlamMapper extends THREE.Group {
     this.name = 'ProgressiveSlamMapper';
     if (callbacks) this.callbacks = callbacks;
 
-    this.sharedXrMeshMaterial = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
-      wireframe: true,
-      transparent: true,
-      opacity: 0.24,
-      depthWrite: false,
-    });
+    this.sharedXrMeshMaterial = new THREE.MeshBasicMaterial({ visible: false });
 
     // 3D Surface-Aligned Hit-Test Reticle
     this.reticleGroup = new THREE.Group();
@@ -253,7 +241,6 @@ export class ProgressiveSlamMapper extends THREE.Group {
     for (const mat of this.sharedOutlineMaterials.values()) {
       mat.opacity = outlineOp;
     }
-    this.sharedXrMeshMaterial.opacity = this.gridOpacity * 0.34;
   }
 
   getGridOpacity(): number {
@@ -424,29 +411,12 @@ export class ProgressiveSlamMapper extends THREE.Group {
   }
 
   updateSlam(
-    dt: number,
     camera: THREE.Camera,
     scanningActive: boolean,
-    motion: MotionGateSnapshot,
     isRecentlyRelocalized: boolean,
     xrFrame?: XRFrame | null,
     simulatorPlanes?: xb.DetectedPlane[],
   ) {
-    this.elapsedTime += dt;
-
-    if (scanningActive && !this.mapLocked && !motion.fastTurningGated) {
-      this.scanWaveRadius += dt * 3.1;
-      if (this.scanWaveRadius > 6.5) {
-        this.scanWaveRadius = 0;
-        camera.getWorldPosition(this.scanWaveOrigin);
-        this.scanWaveStrength = 0.65;
-      } else {
-        this.scanWaveStrength = Math.max(0, 0.78 * (1.0 - this.scanWaveRadius / 6.5));
-      }
-    } else {
-      this.scanWaveStrength = THREE.MathUtils.damp(this.scanWaveStrength, 0, 6.0, dt);
-    }
-
     if (scanningActive) {
       if (!this.mapLocked) {
         this.syncWebXRFrame(xrFrame ?? null, simulatorPlanes ?? []);
@@ -464,15 +434,6 @@ export class ProgressiveSlamMapper extends THREE.Group {
       this.trackingState = 'Tracking';
     } else {
       this.trackingState = 'Searching';
-    }
-
-    // Update shared WebXR shader uniforms once per category (max 7 materials)
-    for (const mat of this.sharedGridMaterials.values()) {
-      mat.uniforms.uTime.value = this.elapsedTime;
-      mat.uniforms.uConfidence.value = 0.94;
-      mat.uniforms.uScanOrigin.value.copy(this.scanWaveOrigin);
-      mat.uniforms.uScanRadius.value = this.scanWaveRadius;
-      mat.uniforms.uScanStrength.value = this.scanWaveStrength;
     }
 
     for (const rec of this.planes.values()) {
@@ -498,7 +459,6 @@ export class ProgressiveSlamMapper extends THREE.Group {
     let mat = this.sharedGridMaterials.get(category);
     if (!mat) {
       mat = createSlamGridMaterial(category, this.gridOpacity);
-      mat.uniforms.uConfidence.value = 0.94;
       this.sharedGridMaterials.set(category, mat);
     }
     return mat;
@@ -834,21 +794,6 @@ export class ProgressiveSlamMapper extends THREE.Group {
         entry.lastChangedTime = changedTime;
       }
     }
-  }
-
-  getMeshMapPoints(): THREE.Vector3[] {
-    const points: THREE.Vector3[] = [];
-    const budget = Math.max(1, Math.floor(800 / Math.max(1, this.xrMeshMap.size)));
-    for (const { mesh } of this.xrMeshMap.values()) {
-      const position = mesh.geometry.getAttribute('position');
-      if (!position) continue;
-      mesh.updateMatrix();
-      const stride = Math.max(1, Math.ceil(position.count / budget));
-      for (let index = 0; index < position.count && points.length < 800; index += stride) {
-        points.push(new THREE.Vector3().fromBufferAttribute(position, index).applyMatrix4(mesh.matrix));
-      }
-    }
-    return points;
   }
 
   private syncSimulatorPlanes(detectedPlanes: xb.DetectedPlane[]) {

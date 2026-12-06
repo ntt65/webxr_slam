@@ -181,15 +181,6 @@ export class SurfaceObservationMapper extends THREE.Points<THREE.BufferGeometry,
     }
   }
 
-  mapPoints(): THREE.Vector3[] {
-    const points: THREE.Vector3[] = [];
-    const stride = Math.max(1, Math.ceil(this.count / 1000));
-    for (let index = 0; index < this.count; index += stride) {
-      points.push(new THREE.Vector3().fromArray(this.positions, index * 3));
-    }
-    return points;
-  }
-
   reset() {
     this.cells.clear();
     this.attribute.clearUpdateRanges();
