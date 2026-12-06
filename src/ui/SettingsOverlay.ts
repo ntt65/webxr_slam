@@ -7,6 +7,7 @@ export interface SettingsOverlayCallbacks {
   onGridOpacityChange: (opacity: number) => void;
   onToggleEdgeDetection: () => void;
   onToggleMapLock: () => void;
+  onRecordingChange: (enabled: boolean) => void;
   onSupplementalScanChange: (enabled: boolean) => void;
   onResetMap: () => void;
 }
@@ -33,6 +34,7 @@ export class SettingsOverlay {
   private readonly lockOffBtn: HTMLButtonElement;
 
   private openedFrom: 'home' | 'scanning' = 'home';
+  private readonly recording = document.createElement('input');
   private readonly supplementalScan = document.createElement('input');
 
   constructor(
@@ -176,7 +178,14 @@ export class SettingsOverlay {
     this.supplementalScan.addEventListener('change', () => {
       callbacks.onSupplementalScanChange(this.supplementalScan.checked);
     });
-    samplingRow.append('깊이·히트 테스트 보완 관측', this.supplementalScan);
+    samplingRow.append('깊이 평면 융합 (실험적)', this.supplementalScan);
+    const recordingRow = document.createElement('label');
+    recordingRow.className = samplingRow.className;
+    this.recording.type = 'checkbox';
+    this.recording.addEventListener('change', () => callbacks.onRecordingChange(this.recording.checked));
+    recordingRow.append('상세 스캔 기록 (개발용)', this.recording);
+    const scope = document.createElement('small');
+    scope.textContent = '두 설정은 다음 스캔을 시작할 때 적용됩니다.';
 
     // 5. Chrome ARCore tip
     const tipBox = document.createElement('div');
@@ -202,7 +211,7 @@ export class SettingsOverlay {
 
     footer.append(resetBtn, this.returnHomeBtn);
 
-    body.append(mmRow, opRow, edgeRow, lockRow, samplingRow, tipBox);
+    body.append(mmRow, opRow, edgeRow, lockRow, samplingRow, recordingRow, scope, tipBox);
     panel.append(header, body, footer);
     this.root.appendChild(panel);
 
@@ -261,7 +270,8 @@ export class SettingsOverlay {
   }
 
   sync(t: SlamTelemetry) {
-    this.supplementalScan.checked = t.supplementalScanEnabled ?? true;
+    this.supplementalScan.checked = t.nextScanOptions?.depth ?? false;
+    this.recording.checked = t.nextScanOptions?.recording ?? false;
     this.minimapHeadingBtn.classList.toggle('is-active', t.minimapMode === 'heading-up');
     this.minimapNorthBtn.classList.toggle('is-active', t.minimapMode === 'north-up');
 

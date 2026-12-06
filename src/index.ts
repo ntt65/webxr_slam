@@ -1,21 +1,10 @@
 import * as xb from 'xrblocks';
 import { SlamMapperScene } from './SlamMapperScene.ts';
 
-function bindDomOverlayToInit(
-  sessionOptions: (XRSessionInit & { domOverlay?: { root: Element } }) | undefined,
-  overlayRoot: Element | null,
-) {
-  if (!sessionOptions || !overlayRoot) return;
-  const deduped = Array.from(new Set([...(sessionOptions.optionalFeatures ?? []), 'depth-sensing']));
-  sessionOptions.depthSensing ??= {
-    usagePreference: ['cpu-optimized'],
-    dataFormatPreference: ['luminance-alpha', 'float32'],
-  };
-  if (!deduped.includes('dom-overlay')) {
-    deduped.push('dom-overlay');
-  }
-  sessionOptions.optionalFeatures = deduped;
-  sessionOptions.domOverlay = { root: overlayRoot };
+import { configureScanSession, scanOptions } from './slam/ScanOptions.ts';
+
+function bindDomOverlayToInit(options: XRSessionInit | undefined, root: Element | null) {
+  configureScanSession(options, root, scanOptions().depth);
 }
 
 function start() {
@@ -36,7 +25,9 @@ function start() {
 
   // Core.ts automatically adds plane-detection, mesh-detection, anchors from options above;
   // explicitly add hit-test and dom-overlay without duplicates.
-  for (const feature of ['hit-test', 'dom-overlay']) {
+  const features = ['hit-test', 'dom-overlay'];
+  if (scanOptions().depth) features.push('depth-sensing');
+  for (const feature of features) {
     if (!options.webxrOptionalFeatures.includes(feature)) {
       options.webxrOptionalFeatures.push(feature);
     }
@@ -48,7 +39,7 @@ function start() {
   const coreWithSettings = xb.core as unknown as {
     webXRSettings?: XRSessionInit & { domOverlay?: { root: Element } };
   };
-  if (overlayRoot && coreWithSettings?.webXRSettings) {
+  if (coreWithSettings?.webXRSettings) {
     bindDomOverlayToInit(coreWithSettings.webXRSettings, overlayRoot);
   }
 
@@ -66,7 +57,7 @@ function start() {
     }
 
     const sessionManager = xb.core.webXRSessionManager;
-    if (sessionManager && overlayRoot) {
+    if (sessionManager) {
       bindDomOverlayToInit(
         sessionManager.getSessionOptions() as
           | (XRSessionInit & { domOverlay?: { root: Element } })

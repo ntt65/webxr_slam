@@ -121,8 +121,8 @@ describe('persistent scan recordings', () => {
     const details = vi.fn(() => telemetry);
     const grid = { width: 2, height: 2, projection: identity, view: identity, map: identity, millimeters: [0, 250, 1000, 8000] };
     recorder.recordDepthSample({ timeMs: 30, grids: [], hits: [] }, [], JSON.stringify([grid]));
-    recorder.captureFrame(frame, referenceSpace, details, identity, () => false);
-    recorder.captureFrame(frame, referenceSpace, details, identity, () => true);
+    recorder.captureFrame(frame, referenceSpace, details, identity, null);
+    recorder.captureFrame(frame, referenceSpace, details, identity, 16);
     expect(details).toHaveBeenCalledTimes(1);
     await recorder.finish();
     const [record] = await listScanRecords();
@@ -245,7 +245,7 @@ describe('persistent scan recordings', () => {
     await recorder.finish();
     const [record] = await listScanRecords();
     expect(record).toMatchObject({ status: 'error', error: 'lost-frame', frameCount: 1 });
-    expect(status).toHaveBeenCalledWith(expect.stringContaining('lost-frame'));
+    expect(status).toHaveBeenCalledWith(expect.stringContaining('lost-frame'), '저장 오류');
   });
 
   it('preserves interruption status when the queue limit is exceeded', async () => {

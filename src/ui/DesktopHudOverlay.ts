@@ -1,3 +1,4 @@
+import { liveMetrics } from '../slam/ScanMeasurements.ts';
 import * as THREE from 'three';
 import type {
   AnchorPinSnapshot,
@@ -61,6 +62,7 @@ export class DesktopHudOverlay {
   private readonly edgeToggleBtn: HTMLButtonElement;
   private readonly mapLockBtn: HTMLButtonElement;
   private isCollapsed = false;
+  private readonly scanMetrics = document.createElement('div');
   private readonly recordingStatus = document.createElement('div');
   private readonly scanDiagnostics = document.createElement('div');
 
@@ -171,7 +173,8 @@ export class DesktopHudOverlay {
       axisPair('Z', 'slam-axis-z', this.coordZ),
     );
 
-    telemetryBar.append(navRow, metaGroup, poseReadout);
+    this.scanMetrics.className = 'slam-help-line';
+    telemetryBar.append(navRow, metaGroup, poseReadout, this.scanMetrics);
 
     // Top-right ALWAYS-VISIBLE 2D SLAM Minimap (mounted independently so it can NEVER overflow)
     this.minimapCard = document.createElement('div');
@@ -396,6 +399,8 @@ export class DesktopHudOverlay {
     edges?: readonly EdgeSegment2D[],
     observations?: readonly THREE.Vector3[],
   ) {
+    const metrics = t.scanMeasurements ? liveMetrics(t.scanMeasurements) : '';
+    if (this.scanMetrics.textContent !== metrics) this.scanMetrics.textContent = metrics;
     const swatchCls =
       t.trackingState === 'Locked'
         ? 'locked'

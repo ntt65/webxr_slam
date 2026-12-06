@@ -1,3 +1,4 @@
+import type { SurfaceSource } from './ScanMeasurements.ts';
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
 import {
@@ -457,10 +458,18 @@ export class ProgressiveSlamMapper extends THREE.Group {
     return coverage;
   }
 
-  hasMappedWall(): boolean {
-    for (const rec of this.planes.values()) if (rec.materialized && rec.category === 'wall') return true;
-    for (const { patch } of this.depthObjects.values()) if (patch.category === 'wall') return true;
-    return false;
+  observedSources(): SurfaceSource[] {
+    const seen = new Set<SurfaceSource>();
+    for (const rec of this.planes.values()) {
+      if (!rec.materialized || !rec.tracked) continue;
+      if (rec.category === 'wall') seen.add('nativeWall');
+      if (rec.category === 'floor') seen.add('nativeFloor');
+    }
+    for (const { patch } of this.depthObjects.values()) {
+      if (patch.category === 'wall') seen.add('depthWall');
+      if (patch.category === 'floor') seen.add('depthFloor');
+    }
+    return [...seen];
   }
 
   getAggregateStats(): {
