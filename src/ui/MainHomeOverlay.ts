@@ -15,6 +15,7 @@ export interface MainHomeCallbacks {
   onOpenSettings: () => void;
   onBackToHome: () => void;
   onLaunchAR: () => void;
+  onLaunchSimulator: () => void;
   onResetMap: () => void;
   onFinishSession: () => void;
 }
@@ -37,6 +38,7 @@ export class MainHomeOverlay {
   private readonly minimapNorthBtn: HTMLButtonElement;
 
   private readonly launchArBtn: HTMLButtonElement;
+  private readonly simulatorBtn: HTMLButtonElement;
   private readonly openSettingsBtn: HTMLButtonElement;
   private readonly backToHomeBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
@@ -177,6 +179,8 @@ export class MainHomeOverlay {
     this.launchArBtn = this.makeCta('AR 카메라 스캔 시작', 'slam-cta-btn is-primary', () =>
       callbacks.onLaunchAR(),
     );
+    this.simulatorBtn = this.makeCta('데스크톱 시뮬레이터', 'slam-cta-btn', callbacks.onLaunchSimulator);
+    this.showSimulator(false);
     this.backToHomeBtn = this.makeCta('← 메인으로', 'slam-cta-btn', () =>
       callbacks.onBackToHome(),
     );
@@ -184,7 +188,7 @@ export class MainHomeOverlay {
     this.finishBtn = this.makeCta('세션 종료', 'slam-cta-btn is-danger', () =>
       callbacks.onFinishSession(),
     );
-    actionsWrap.append(this.launchArBtn, this.backToHomeBtn, this.resetBtn, this.finishBtn);
+    actionsWrap.append(this.launchArBtn, this.simulatorBtn, this.backToHomeBtn, this.resetBtn, this.finishBtn);
 
     this.arSupportNote = document.createElement('p');
     this.arSupportNote.className = 'slam-home-subtitle';
@@ -192,7 +196,7 @@ export class MainHomeOverlay {
     this.arSupportNote.style.fontSize = '0.75rem';
     this.arSupportNote.style.lineHeight = '1.5';
     this.arSupportNote.textContent =
-      'Android Chrome 벽·천장 인식 팁: 주소창 chrome://flags → WebXR Incubations를 Enabled로 켜고, 단색 흰 벽은 모서리·문틀·액자부터 비추며 좌우로 천천히 이동하세요.';
+      'Android Chrome에서 HTTPS로 접속하세요. 벽을 스캔할 때 문틀이나 모서리를 비추며 좌우로 천천히 이동하세요.';
 
     settingsCard.append(arTitle, mmRow, opRow, actionsWrap, this.arSupportNote);
 
@@ -308,9 +312,14 @@ export class MainHomeOverlay {
   setBusy(busy: boolean, label?: string) {
     this.isBusy = busy;
     this.launchArBtn.disabled = busy;
+    this.simulatorBtn.disabled = busy;
     if (busy && label) {
       this.launchArBtn.textContent = label;
     }
+  }
+
+  showSimulator(visible: boolean) {
+    this.simulatorBtn.style.display = visible ? '' : 'none';
   }
 
   showNotice(text: string) {
@@ -353,7 +362,7 @@ export class MainHomeOverlay {
             ? 'AR 카메라 다시 시작'
             : 'AR 카메라 스캔 시작';
       } else {
-        this.launchArBtn.textContent = 'WebXR AR 카메라 시작 (또는 XR 시뮬레이터)';
+        this.launchArBtn.textContent = 'AR 카메라 스캔 시작';
       }
     }
 

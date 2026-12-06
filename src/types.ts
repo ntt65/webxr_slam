@@ -15,7 +15,8 @@ export type PlaneCategory =
   | 'shelf'
   | 'bench'
   | 'step'
-  | 'ceiling';
+  | 'ceiling'
+  | 'horizontal';
 
 export type PlaneOrientation = 'horizontal' | 'vertical';
 
@@ -41,6 +42,7 @@ export interface SlamPlaneSnapshot {
   confidence: number;
   locked: boolean;
   worldPolygon: THREE.Vector3[];
+  holes?: THREE.Vector3[][];
 }
 
 export interface SlamHitResult {
@@ -65,8 +67,10 @@ export interface RelocalizationEventInfo {
   count: number;
   lastErrorMeters: number;
   lastErrorDeg: number;
+  remainingErrorMeters: number;
+  remainingErrorDeg: number;
   lastTimestamp: number;
-  reason: 'loop-closure' | 'origin-anchor' | 'manual';
+  reason: 'loop-closure' | 'origin-anchor' | 'reference-reset' | 'manual';
 }
 
 export interface SlamTelemetry {
@@ -96,6 +100,8 @@ export interface SlamTelemetry {
   lastDriftErrorM: number;
   lastDriftErrorDeg: number;
   webxrSupported: boolean;
-  scanDiagnostics?: { featureStatus: string; meshCount: number; retainedPlanes: number; surfacePoints: number; depthTriangles: number };
+  horizontalFov?: number;
+  coverage?: { nativeFloor: number; addedFloor: number; nativeWall: number; addedWall: number; addedHorizontal: number };
+  scanDiagnostics?: { featureStatus: string; meshCount: number; retainedPlanes: number; surfacePoints: number; depthTriangles?: number; depthPlanes?: number; depthProcessingMs?: number; maxLayerRmsMeters?: number };
   supplementalScanEnabled?: boolean;
 }

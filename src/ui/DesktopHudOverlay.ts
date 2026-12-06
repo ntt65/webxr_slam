@@ -408,7 +408,7 @@ export class DesktopHudOverlay {
     this.statusLabel.textContent = t.mapLocked ? '지도 잠금' : t.trackingState;
     const diagnostics = t.scanDiagnostics;
     if (diagnostics) {
-      this.scanDiagnostics.textContent = `${diagnostics.featureStatus} · 메시 ${diagnostics.meshCount} · 보존 평면 ${diagnostics.retainedPlanes} · 관측점 ${diagnostics.surfacePoints} · 깊이 면 ${diagnostics.depthTriangles}`;
+      this.scanDiagnostics.textContent = `${diagnostics.featureStatus} · 메시 ${diagnostics.meshCount} · 보존 평면 ${diagnostics.retainedPlanes} · 관측 셀 ${diagnostics.surfacePoints} · 깊이 확정면 ${diagnostics.depthPlanes ?? 0}`;
     }
 
     this.planesValue.textContent = String(t.planeCount);

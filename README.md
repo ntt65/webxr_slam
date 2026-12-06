@@ -18,7 +18,7 @@ WebXR, **XR Blocks (`xrblocks@0.25.0`)**, **Three.js (`three@0.186.0`)** 및 Van
 - **1:1 `Map<XRPlane, PlaneRecord>` + `lastChangedTime` 게이팅**:
   - WebXR `frame.detectedPlanes`의 `XRPlane` 객체 자체를 키로 1:1 매핑하여 매 프레임 중복 메쉬 생성을 원천 차단합니다.
   - `plane.lastChangedTime`이 실제로 갱신되었을 때만 폴리곤 지오메트리를 재계산하여 모바일 CPU/GPU 부하와 발열을 대폭 절감합니다.
-  - ARCore가 작은 평면을 더 큰 벽/바닥 평면으로 병합(Subsumed)하거나 폐기하면 즉시 `removeFromParent()` 및 `geometry.dispose()`를 호출해 GPU 메모리(VRAM)를 해제합니다.
+  - 위치를 잠시 읽을 수 없는 평면은 이전 경계를 유지하고 3D 표시와 선택을 보류합니다. 기기 목록에서 빠진 면은 관측 이력에 따라 보존하며, 병합·삭제로 사라진 면은 지오메트리를 해제합니다.
 - **카테고리별 공유 셰이더 재질**: 평면마다 새 셰이더를 컴파일하지 않고 7개 카테고리(`floor`, `wall`, `ceiling`, `step`, `table`, `shelf`, `bench`)의 사전 컴파일된 공유 `ShaderMaterial`과 외곽선 재질을 재사용해 모바일 WebGL 컨텍스트 크래시를 방지합니다.
 - **수평 바닥·수직 벽·천장·계단(단차) 자동 분류**: ARCore 평면의 `orientation` 및 기준 바닥 높이 대비 상대 고도로 바닥, 계단/단차, 테이블, 벽, 천장을 실시간 분류하고 커스텀 GLSL 안티앨리어싱 미터 그리드(`0.25m` / `1.0m`)와 외곽선(`THREE.LineLoop`)을 렌더링합니다.
 - **네이티브 `mesh-detection` 지원**: 헤드셋 등 `frame.detectedMeshes`를 지원하는 기기에서는 `Map<XRMesh, XrMeshEntry>` + `lastChangedTime` 기반으로 공간 와이어프레임 메쉬도 함께 추적합니다.
@@ -33,7 +33,7 @@ WebXR, **XR Blocks (`xrblocks@0.25.0`)**, **Three.js (`three@0.186.0`)** 및 Van
 1. **통합 좌표계(`MapRoot`)**: 평면 지도, 3D 교선 엣지, 6DoF 이동 궤적, 공간 앵커를 단일 `MapRoot` 하위에 배치해 강체(Rigid Body)로 일관되게 정렬합니다.
 2. **원점 기준 앵커**: 첫 안정적 평면 인식 시 원점 `XRAnchor` 및 `XRReferenceSpace` `reset` 이벤트를 추적해 누적 오차를 감시합니다.
 3. **고신뢰 평면 잠금(`LOCKED_MAPPED`)**: 충분히 관측·수렴된 평면을 잠금 상태로 표시하고 `Map Lock` 토글로 스캔 업데이트를 일시 고정할 수 있습니다.
-4. **루프 클로저(Loop Closure)**: `2.0m` 이상 이동 후 원점·잠금 평면·사용자 앵커 구역을 재방문하면 위치/방향 오차를 부드럽게 수렴시키고 `Relocalized` 상태로 표시합니다.
+4. **재방문과 드리프트 보정**: `2.0m` 이상 이동 후 이전 구역으로 돌아오면 재방문을 기록합니다. 원점 앵커로 보정할 수 없는 세션에서는 같은 바닥과 방향이 다른 두 벽이 대응하고 잔차가 줄어들 때 지도 위치와 방향을 보정합니다.
 5. **빠른 회전 게이팅 & 원탭 보정**: 각속도 `42 deg/s` 초과의 급격한 회전 중에는 스캔 갱신을 자동 보류하며, 하단 `위치·방향 보정` 버튼으로 즉시 재정렬할 수 있습니다.
 
 ### 5) WebXR AR 2D DOM 오버레이 (`dom-overlay`) & 3D 공간 제어판
@@ -55,7 +55,7 @@ WebXR, **XR Blocks (`xrblocks@0.25.0`)**, **Three.js (`three@0.186.0`)** 및 Van
 | **`DriftRelocalizer`** | `src/slam/DriftRelocalizer.ts` | 5계층 드리프트 보정 엔진. 카메라 선/각속도 분석, 빠른 회전 게이팅(`> 42 deg/s`), 짐벌락 방지 수평 방향 추출(`extractHorizontalForwardXZ`), 원점 `XRAnchor` 및 `reset` 이벤트 추적, 루프 클로저, `MapRoot` 강체 보정 |
 | **`PathTrailVisualizer`** | `src/slam/PathTrailVisualizer.ts` | `MapRoot` 기준 6DoF 카메라 이동 궤적 샘플링, 바닥 투영 3D 경로 라인(`THREE.Line`) 및 웨이포인트 브레드크럼(`InstancedMesh`) 렌더링, 총 이동 거리 계산 |
 | **`AnchorPinManager`** | `src/slam/AnchorPinManager.ts` | 6파트 절차적 복합 3D 앵커 핀, XR Blocks `UICard` + `FaceCamera` 실시간 거리 측정 라벨, 이전 앵커 구간 점선, WebXR `xb.world.anchors` 연동 |
-| **`slamGridShader`** | `src/shaders/slamGridShader.ts` | 커스텀 GLSL `ShaderMaterial`(`fwidth` 안티앨리어싱 `0.25m`/`1.0m` 미터 그리드, 장거리 페이드, 방사형 스캔 웨이브) 및 카테고리별 공유 외곽선 재질 |
+| **`slamGridShader`** | `src/shaders/slamGridShader.ts` | 안티앨리어싱 `0.25m`/`1.0m` 미터 격자, 장거리 페이드, 카테고리별 공유 외곽선 재질 |
 | **`MainHomeOverlay`** | `src/ui/MainHomeOverlay.ts` | `#slam-dom-overlay-root`에 마운트되는 시작 메인 홈 및 세션 종료 요약 오버레이. 원탭 `AR 카메라 스캔 시작`, `⚙ 설정`, `← 메인으로`, 전체 2D 지도 요약 및 앵커 목록 제공 |
 | **`SettingsOverlay`** | `src/ui/SettingsOverlay.ts` | 메인 화면 및 실시간 AR 스캔 화면 모두에서 열리는 전용 설정 오버레이(AR 세션 유지). 2D 지도 방향, 그리드 투명도, 교선 엣지, 스캔 잠금, 지도 초기화 및 원래 화면 복귀 제공 |
 | **`DesktopHudOverlay`** | `src/ui/DesktopHudOverlay.ts` | WebXR AR `dom-overlay` 위에서 동작하는 2D HUD. 독립 고정된 좌측 상단(`← 메인`, `⚙ 설정`, 상태·6DoF) 및 우측 상단 2D 미니맵, `beforexrselect` 차단, 접이식 하단 컨트롤 독 제공 |
@@ -66,10 +66,9 @@ WebXR, **XR Blocks (`xrblocks@0.25.0`)**, **Three.js (`three@0.186.0`)** 및 Van
 
 ## 3. Android Chrome 최적 인식 설정 및 사용 방법
 
-1. **Chrome 실험실 플래그 활성화 (권장)**
-   - Android Chrome 주소창에 `chrome://flags` 입력
-   - **`WebXR Incubations`** 항목을 **Enabled**로 변경 후 브라우저 재시작(Relaunch)
-   - 수직 벽면·천장 및 메쉬(`plane-detection` / `mesh-detection`) 인식 안정성이 크게 향상됩니다.
+1. **Android Chrome에서 보안 접속**
+   - ARCore를 지원하는 기기에서 HTTPS 주소를 엽니다. 개발 PC의 서버를 USB로 연결할 때는 Chrome DevTools 포트 포워딩을 거쳐 휴대폰의 `localhost`에서 엽니다. [Android WebXR 실행 조건](https://developers.google.com/ar/develop/webxr/requirements)
+   - 데스크톱 브라우저가 WebXR AR을 지원하지 않으면 홈에서 **데스크톱 시뮬레이터**를 열 수 있습니다.
 2. **스캔 요령 (단안 RGB + IMU 시차 원리)**
    - 앱 실행 후 **`AR 카메라 스캔 시작`**을 탭해 라이브 카메라 패스스루에 진입합니다.
    - 제자리에서 고개만 돌리기보다, 기기를 들고 **좌우·전후로 40~60cm 천천히 평행 이동**하면서 바닥과 벽이 만나는 경계·기둥을 비추면 시차(Parallax)가 확보되어 평면과 모서리 엣지가 빠르게 확장됩니다.
@@ -107,7 +106,7 @@ SlamMapperScene (xb.Script)
     ├── types.ts                         # 순수 WebXR AR 상태, 평면/교선 엣지/앵커/재보정/텔레메트리 타입 정의
     ├── SlamMapperScene.ts               # 메인 xb.Script 씬 오케스트레이터 (AR 세션 직접 실행, domOverlayState 전환, MapRoot)
     ├── shaders/
-    │   └── slamGridShader.ts            # 커스텀 GLSL 안티앨리어싱 미터 그리드·스캔 웨이브 셰이더 및 공유 재질
+    │   └── slamGridShader.ts            # 커스텀 GLSL 안티앨리어싱 미터 격자와 공유 외곽선 재질
     ├── slam/
     │   ├── ProgressiveSlamMapper.ts     # 1:1 XRPlane/XRMesh 매핑, lastChangedTime 최적화, 즉시 dispose, 토폴로지 버전 관리
     │   ├── PlaneIntersectionEdgeExtractor.ts # 평면 교선 기반 3D 모서리·벽 코너·계단 실루엣 엣지 추출기
@@ -132,13 +131,13 @@ SlamMapperScene (xb.Script)
 - 하단 컨트롤의 `문제 표시`로 인식이 잘되지 않는 시점을 남길 수 있습니다. 지도 초기화·잠금·수동 보정과 기준 공간 재설정도 이벤트로 기록됩니다.
 - 홈의 `스캔 기록`에서 JSON 내보내기와 선택 삭제를 할 수 있습니다. 파일에는 표면 ID와 지오메트리 버전이 포함되며, 변경된 폴리곤·메시 데이터가 해당 버전에 저장됩니다. 각 표본의 표면 목록으로 당시 추적 상태를 확인할 수 있습니다.
 - 약 1초마다 기록 청크를 저장합니다. 갑자기 페이지가 닫히면 마지막 저장 청크까지 내보낼 수 있으며 `미종료`로 표시됩니다. 저장 한도는 스캔당 16MiB, 전체 100MiB, 저장 대기 4MiB입니다. 기록 한도·저장 오류는 스캔 화면에 표시됩니다.
-- JSON은 `schemaVersion: 1`을 사용합니다. 시간은 UTC 시작 시각과 경과 밀리초, 좌표는 m 단위이며 네이티브 관측은 XR 기준 공간, 앱 결과는 `MapRoot` 좌표입니다. `app-build-id` 메타 태그가 있으면 빌드 식별자를 저장하고, 값이 없으면 `appBuildId`는 `null`입니다.
-- 홈의 `기록 재생` 또는 `JSON 불러오기`에서 녹화된 카메라 이동과 평면·메시 관측을 2D로 확인합니다. `현재 코드로 평면 비교`는 저장된 표본을 현재 평면 매퍼에서 처리해 당시 평면 수·면적과 비교합니다.
-- 스캔 중 지도 범위에서 반경 3·5·10·20m 또는 전체 지도를 선택할 수 있습니다. 큰 평면을 잠시 놓쳐도 2D 지도에 보존하고, 새 관측이 보존 면을 덮으면 이전 면을 정리합니다. 실시간 앵커 선택은 현재 추적 중인 면을 사용합니다.
-- 선택 기능으로 제공되는 CPU 깊이 표본이나 여러 방향의 히트 테스트를 3D·2D 관측점으로 표시합니다. 깊이 표본은 가까운 이웃을 연결해 국소 삼각형 표면을 만들며, 깊이가 급변하는 경계를 건너뛰고 최대 2만 삼각형을 누적합니다. 네이티브 메시 정점도 2D에 표시합니다. 평면 면적 통계는 관측점과 구분합니다.
+- 새 JSON은 v2입니다. 기존 v1도 열 수 있습니다. v2는 빌드 ID, 융합 설정, 깊이 격자(mm), 화면 내 표본 위치, 뷰·투영·지도 행렬과 겹침 계산에 사용한 네이티브 경계를 저장합니다. 누적 기록이 8MiB 또는 저장 대기가 2MiB에 이르면 깊이 입력 저장을 종료하고 이후 구간에는 측정값을 남깁니다.
+- 홈의 `기록 재생` 또는 `JSON 불러오기`에서 카메라 이동과 네이티브 관측을 확인합니다. `현재 코드로 평면 비교`를 누르면 v2의 깊이 입력을 실시간과 같은 함수로 다시 처리해 확정면 경계를 지도에 표시합니다. 재생 제목에 표시된 요약 구간에서는 당시 측정값을 봅니다.
+- 스캔 중 지도 범위에서 반경 3·5·10·20m 또는 전체 지도를 선택할 수 있습니다. 잠긴 평면과 서로 다른 위치에서 반복 관측한 작은 벽은 추적 목록에서 빠져도 2D 지도에 보존합니다. 핀은 현재 추적 중인 네이티브 면과 깊이로 확정한 면에 놓을 수 있습니다.
+- 카메라 화면에는 인식 평면의 외곽선과 미터 격자, 미니맵에는 외곽선을 표시합니다. 깊이 관측을 켜고 옆으로 천천히 움직이면 앱이 10cm 이상 떨어진 세 카메라 위치에서 같은 구역을 확인해 바닥·벽 후보를 확정합니다. 네이티브 면과 겹친 부분은 추가 면적에서 뺍니다. 바닥 높이를 확인할 수 없는 수평면은 별도로 분류합니다. 히트 테스트 접점은 개발용 기록에만 사용합니다.
 - 영속 앵커를 제공하는 기기에서는 이전 지도 하나를 기기에 보관합니다. AR 재시작 시 같은 앵커를 다시 추적하면 이전에 관측한 평면을 2D 지도에 복원하고 이어서 스캔합니다. 복원이 불가능하면 새 스캔을 시작하며, 이전 측정은 홈의 기록으로 열 수 있습니다. `지도 초기화`는 이어서 스캔할 지도도 초기화합니다. [WebXR Anchors Module](https://immersive-web.github.io/anchors/)
 - 개선 효과를 비교하려면 AR 시작 전에 `설정 → 깊이·히트 테스트 보완 관측`을 끈 경우와 켠 경우를 같은 Android 기기·공간·동선에서 각 3회씩 60초 실행합니다. 공통 앵커로 이어지는 환경에서는 각 비교 회차 전에 지도를 초기화합니다. 10m 왕복 후 평면이 남는지 확인하고, 5분 연속 스캔에서는 발열과 프레임 저하를 기록합니다.
-- 홈의 기록 재생 화면에서 10·30·60초의 앱 반영 평면 면적, 중복 제거한 보완 관측점 수와 표본 기준 추정 FPS를 비교합니다. 보완 관측점은 평면 면적에 합산하지 않습니다. 인식이 좁아지는 순간은 `문제 표시`로 남기고 각 기록을 JSON으로 내보냅니다. JSON에는 보완 관측점, 관측 출처, 추가 삼각형 수와 처리 시간이 포함됩니다.
+- 재생 화면에서 10·30·60초의 바닥·벽 합집합 면적과 깊이로 추가된 면적, XR 프레임 간격 중앙값을 환산한 FPS, 최초 벽 감지 시각을 확인합니다. 인식이 좁아지는 순간에는 `문제 표시`를 누르고 각 기록을 JSON으로 내보냅니다.
 
 ### 실행 명령
 

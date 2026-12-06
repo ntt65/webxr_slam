@@ -1,4 +1,8 @@
-import type { SlamTelemetry } from '../types.ts';
+import { fusionSettings } from './DepthSurfaceFusion.ts';
+import type { SurfaceSample } from './SurfaceObservationMapper.ts';
+import type { SlamPlaneSnapshot, SlamTelemetry } from '../types.ts';
+
+declare const __SCAN_BUILD_ID__: string;
 
 const DATABASE_NAME = 'spatial-slam-recordings';
 const MAX_SCAN_BYTES = 16 * 1024 * 1024;
@@ -33,7 +37,8 @@ interface SurfaceVersion {
 }
 
 export interface ScanRecordSummary {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
+  fusionSettings?: typeof fusionSettings;
   id: string;
   startedAt: string;
   updatedAt: string;
@@ -160,7 +165,7 @@ export async function exportScanRecord(id: string): Promise<Blob> {
       }
       const chunks = chunksRequest.result as ScanChunk[];
       const parts: BlobPart[] = [
-        '{"schemaVersion":1,"coordinateConvention":{"unit":"meter","matrixOrder":"column-major","nativeSpace":"xr-reference","mappedSpace":"MapRoot"},"summary":',
+        `{"schemaVersion":${summary.schemaVersion},"coordinateConvention":{"unit":"meter","matrixOrder":"column-major","nativeSpace":"xr-reference","mappedSpace":"MapRoot"},"summary":`,
         JSON.stringify(summary),
         ',"chunks":[',
       ];
@@ -192,7 +197,12 @@ export class ScanRecorder {
   private readonly meshes = new WeakMap<object, SurfaceVersion>();
   private surfaceSequence = 0;
   private lastSampleAt = -Infinity;
-  private previousFrameAt = 0;
+  private previousFrameAt: number | undefined;
+  private readonly frameIntervals = new Uint32Array(1001);
+  private intervalCount = 0;
+  private firstWallMs?: number;
+  private depthInputComplete = true;
+  private recordedNative?: readonly SlamPlaneSnapshot[];
   private pending: string[] = [];
   private pendingBytes = 0;
   private queuedBytes = 0;
@@ -211,7 +221,8 @@ export class ScanRecorder {
     const now = new Date().toISOString();
     const features = (session as (XRSession & { enabledFeatures?: readonly string[] }) | undefined)?.enabledFeatures;
     this.summary = {
-      schemaVersion: 1,
+      schemaVersion: 2,
+      fusionSettings,
       id: crypto.randomUUID(),
       startedAt: now,
       updatedAt: now,
@@ -222,7 +233,7 @@ export class ScanRecorder {
       error: null,
       browser: navigator.userAgent,
       origin: location.origin,
-      appBuildId: document.querySelector<HTMLMetaElement>('meta[name="app-build-id"]')?.content ?? null,
+      appBuildId: document.querySelector<HTMLMetaElement>('meta[name="app-build-id"]')?.content ?? (typeof __SCAN_BUILD_ID__ === 'string' ? __SCAN_BUILD_ID__ : null),
       enabledFeatures: features ? Array.from(features) : null,
       sampleIntervalMs: 100,
       frameCount: 0,
@@ -282,7 +293,10 @@ export class ScanRecorder {
   private append(entry: object): boolean {
     if (this.stopped) return false;
     const text = JSON.stringify(entry);
-    const bytes = encoder.encode(text).byteLength + 1;
+    return this.appendText(text, encoder.encode(text).byteLength + 1);
+  }
+
+  private appendText(text: string, bytes: number): boolean {
     if (this.pendingBytes + this.queuedBytes + bytes > MAX_QUEUE_BYTES ||
         this.summary.bytes + this.pendingBytes + bytes > MAX_SCAN_BYTES) {
       this.flush();
@@ -305,11 +319,46 @@ export class ScanRecorder {
   }
 
   recordEvent(name: string, detail?: unknown) {
+    if (name === 'map-reset') this.firstWallMs = undefined;
     if (this.append({ type: 'event', elapsedMs: performance.now() - this.started, name, detail })) {
       this.summary.eventCount++;
       return true;
     }
     return false;
+  }
+
+  recordDepthSample(sample: SurfaceSample, native?: readonly SlamPlaneSnapshot[]) {
+    if (this.stopped) return;
+    if (sample.depthError) this.recordEvent('depth-error', { name: sample.depthError });
+    if (sample.hits.length) this.recordEvent('supplemental-samples', { source: 'hit-test', millimeters: sample.hits });
+    if (!this.depthInputComplete) return;
+    // Keep space for tracking/area summaries when full-resolution input is exhausted.
+    const masks = native && native !== this.recordedNative ? native.map(plane => ({
+      category: plane.category, orientation: plane.orientation, polygon: plane.worldPolygon.map(point => point.toArray()),
+    })) : undefined;
+    const text = JSON.stringify({ type: 'event', elapsedMs: performance.now() - this.started, name: 'depth-input',
+      detail: { timeMs: sample.timeMs, grids: sample.grids, native: masks } });
+    const bytes = encoder.encode(text).byteLength + 1;
+    if (this.summary.bytes + this.pendingBytes + bytes >= MAX_SCAN_BYTES / 2 ||
+        this.queuedBytes + this.pendingBytes + bytes >= MAX_QUEUE_BYTES / 2) {
+      this.depthInputComplete = false;
+      this.recordEvent('depth-input-end');
+      return;
+    }
+    if (this.appendText(text, bytes)) {
+      this.summary.eventCount++;
+      if (native) this.recordedNative = native;
+    }
+  }
+
+  private medianFps() {
+    if (!this.intervalCount) return null;
+    let count = 0;
+    for (let ms = 1; ms < this.frameIntervals.length; ms++) {
+      count += this.frameIntervals[ms];
+      if (count * 2 >= this.intervalCount) return 1000 / ms;
+    }
+    return null;
   }
 
   private version(object: object, changedAt: number | undefined, versions: WeakMap<object, SurfaceVersion>) {
@@ -333,9 +382,15 @@ export class ScanRecorder {
     mapTransform: readonly number[],
   ) {
     const elapsedMs = performance.now() - this.started;
-    const frameIntervalMs = elapsedMs - this.previousFrameAt;
+    const frameIntervalMs = this.previousFrameAt === undefined ? null : elapsedMs - this.previousFrameAt;
+    if (frame && frameIntervalMs && frameIntervalMs > 0) {
+      this.frameIntervals[Math.max(1, Math.min(1000, Math.round(frameIntervalMs)))]++;
+      this.intervalCount++;
+    }
     this.previousFrameAt = elapsedMs;
-    if (this.stopped || elapsedMs - this.lastSampleAt < this.summary.sampleIntervalMs) return;
+    if (this.firstWallMs === undefined && telemetry.wallCount > 0) this.firstWallMs = elapsedMs;
+    const intervalMs = !this.depthInputComplete && this.summary.bytes >= MAX_SCAN_BYTES * 0.75 ? 1000 : this.summary.sampleIntervalMs;
+    if (this.stopped || elapsedMs - this.lastSampleAt < intervalMs) return;
     this.lastSampleAt = elapsedMs;
     try {
       const source = frame as (XRFrame & ObservationFrame) | null | undefined;
@@ -418,6 +473,9 @@ export class ScanRecorder {
           edgeCount: telemetry.edgeSegmentCount,
           anchorCount: telemetry.anchorCount,
           scanDiagnostics: telemetry.scanDiagnostics,
+          coverage: telemetry.coverage,
+          medianFps: this.medianFps(),
+          firstWallMs: this.firstWallMs,
         },
       })) {
         this.summary.frameCount++;

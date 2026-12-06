@@ -2,12 +2,21 @@ import * as THREE from 'three';
 import * as xb from 'xrblocks';
 import type { RelocalizationEventInfo } from '../types.ts';
 
-export interface KeyframeLandmark {
+interface KeyframeLandmark {
   id: string;
   position: THREE.Vector3;
-  normal: THREE.Vector3;
   recordedAtPathDist: number;
-  lastRelocalizedAt: number;
+  lastRevisitedAt: number;
+  wasNear: boolean;
+  left: boolean;
+}
+
+export interface PlaneAlignmentObservation {
+  category: 'floor' | 'wall';
+  mapPoint: THREE.Vector3;
+  mapNormal: THREE.Vector3;
+  xrPoint: THREE.Vector3;
+  xrNormal: THREE.Vector3;
 }
 
 export interface MotionGateSnapshot {
@@ -31,9 +40,9 @@ const _upVec = new THREE.Vector3();
 const _deltaQuat = new THREE.Quaternion();
 const _invMapMat = new THREE.Matrix4();
 const _mapPos = new THREE.Vector3();
-const _anchorPos = new THREE.Vector3();
-const _anchorQuat = new THREE.Quaternion();
-const _anchorFwd = new THREE.Vector3();
+const UP = new THREE.Vector3(0, 1, 0);
+const MIN_CORRECTION_METERS = 0.025;
+const MIN_CORRECTION_RADIANS = THREE.MathUtils.degToRad(0.8);
 
 /**
  * Gimbal-free horizontal forward vector extraction on the XZ plane.
@@ -93,23 +102,21 @@ export class DriftRelocalizer {
 
   // Origin Reference Anchor state
   private originPosition: THREE.Vector3 | null = null;
-  private originInitialAnchorPos: THREE.Vector3 | null = null;
-  private originInitialAnchorYaw = 0;
+  private mapToAnchor?: THREE.Matrix4;
+  private anchorGeneration = 0;
   private originXbAnchorId: string | null = null;
   private boundRefSpace: XRReferenceSpace | null = null;
   private refSpaceResetHandler: ((event: XRReferenceSpaceEvent) => void) | null = null;
   private readonly referenceBasis = new THREE.Matrix4();
   private readonly inverseReferenceBasis = new THREE.Matrix4();
   private readonly correctionMatrix = new THREE.Matrix4();
-  private readonly correctionRotation = new THREE.Quaternion();
   private readonly unitScale = new THREE.Vector3(1, 1, 1);
-  private readonly worldUp = new THREE.Vector3(0, 1, 0);
 
   // Smooth rigid-body correction applied to MapRoot
   private readonly targetCorrectionPos = new THREE.Vector3();
   private readonly currentCorrectionPos = new THREE.Vector3();
-  private targetCorrectionYaw = 0;
-  private currentCorrectionYaw = 0;
+  private readonly targetCorrectionRotation = new THREE.Quaternion();
+  private readonly currentCorrectionRotation = new THREE.Quaternion();
 
   // Keyframe landmarks for revisit loop-closure detection
   private readonly landmarks: KeyframeLandmark[] = [];
@@ -121,35 +128,42 @@ export class DriftRelocalizer {
   constructor(
     mapRoot: THREE.Group,
     onRelocalized?: (info: RelocalizationEventInfo) => void,
+    private readonly onRevisit?: (id: string) => void,
   ) {
     this.mapRoot = mapRoot;
     this.onRelocalized = onRelocalized;
   }
 
   /** Lock an Origin Reference Landmark (and real WebXR XRAnchor if available) */
-  async ensureOriginAnchor(worldPoint: THREE.Vector3, camera: THREE.Camera, pathDistM: number) {
+  async ensureOriginAnchor(mapPoint: THREE.Vector3, camera: THREE.Camera, pathDistM: number) {
     if (this.originPosition) return;
-    this.originPosition = worldPoint.clone();
+    this.originPosition = mapPoint.clone();
+    this.registerLandmark('origin', mapPoint, pathDistM);
 
-    this.registerLandmark('origin', worldPoint, new THREE.Vector3(0, 1, 0), pathDistM);
-
-    // Try creating a real WebXR spatial anchor at the origin point
+    const generation = this.anchorGeneration;
     try {
       const anchorMgr = xb.world?.anchors;
-      if (anchorMgr && typeof XRRigidTransform !== 'undefined') {
+      if (anchorMgr && (anchorMgr.capability === 'session-only' || anchorMgr.capability === 'persistent') &&
+          typeof XRRigidTransform !== 'undefined') {
         const fwd = extractHorizontalForwardXZ(camera);
         const yaw = Math.atan2(-fwd.x, -fwd.z);
-        const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+        this.mapRoot.updateWorldMatrix(true, false);
+        const xrPosition = mapPoint.clone().applyMatrix4(this.mapRoot.matrixWorld);
+        const xrRotation = new THREE.Quaternion().setFromAxisAngle(UP, yaw);
         const pose = new XRRigidTransform(
-          { x: worldPoint.x, y: worldPoint.y, z: worldPoint.z, w: 1 },
-          { x: q.x, y: q.y, z: q.z, w: q.w },
+          { x: xrPosition.x, y: xrPosition.y, z: xrPosition.z, w: 1 },
+          { x: xrRotation.x, y: xrRotation.y, z: xrRotation.z, w: xrRotation.w },
         );
-        const created = await anchorMgr.create(pose, 'SLAM_ORIGIN_ANCHOR');
-        if (created) {
-          this.originXbAnchorId = created.id;
-          this.originInitialAnchorPos = worldPoint.clone();
-          this.originInitialAnchorYaw = yaw;
+        const mapToAnchor = new THREE.Matrix4().compose(xrPosition, xrRotation, this.unitScale).invert()
+          .multiply(this.mapRoot.matrixWorld);
+        const created = await anchorMgr.create(pose, 'SLAM_ORIGIN_ANCHOR', this.boundRefSpace);
+        if (!created) return;
+        if (generation !== this.anchorGeneration) {
+          anchorMgr.delete(created.id);
+          return;
         }
+        this.originXbAnchorId = created.id;
+        this.mapToAnchor = mapToAnchor;
       }
     } catch {
       // Desktop / non-anchor browsers use world-locked origin cleanly
@@ -169,24 +183,15 @@ export class DriftRelocalizer {
       this.referenceBasis.premultiply(delta.clone().invert());
       this.inverseReferenceBasis.copy(this.referenceBasis).invert();
       this.applyMapTransform();
-      this.relocalizationCount++;
-      this.relocalizedBadgeUntil = this.elapsedSec + 3.0;
-      this.lastErrorMeters = new THREE.Vector3().setFromMatrixPosition(delta).length();
-      this.lastErrorDeg = THREE.MathUtils.radToDeg(new THREE.Quaternion().setFromRotationMatrix(delta).angleTo(new THREE.Quaternion()));
-      this.onRelocalized?.({
-        count: this.relocalizationCount,
-        lastErrorMeters: this.lastErrorMeters,
-        lastErrorDeg: this.lastErrorDeg,
-        lastTimestamp: this.elapsedSec,
-        reason: 'origin-anchor',
-      });
+      const meters = new THREE.Vector3().setFromMatrixPosition(delta).length();
+      const angle = new THREE.Quaternion().setFromRotationMatrix(delta).angleTo(new THREE.Quaternion());
+      if (meters > 1e-6 || angle > 1e-6) this.reportCorrection('reference-reset', meters, angle, 0, 0);
     };
     refSpace.addEventListener('reset', this.refSpaceResetHandler);
   }
 
   private applyMapTransform() {
-    this.correctionRotation.setFromAxisAngle(this.worldUp, this.currentCorrectionYaw);
-    this.correctionMatrix.compose(this.currentCorrectionPos, this.correctionRotation, this.unitScale)
+    this.correctionMatrix.compose(this.currentCorrectionPos, this.currentCorrectionRotation, this.unitScale)
       .premultiply(this.referenceBasis)
       .decompose(this.mapRoot.position, this.mapRoot.quaternion, this.mapRoot.scale);
     this.mapRoot.updateMatrixWorld(true);
@@ -202,6 +207,7 @@ export class DriftRelocalizer {
   detachReferenceSpace() {
     if (this.boundRefSpace && this.refSpaceResetHandler) {
       this.boundRefSpace.removeEventListener('reset', this.refSpaceResetHandler);
+      this.anchorGeneration++;
     }
     this.boundRefSpace = null;
     this.refSpaceResetHandler = null;
@@ -210,20 +216,20 @@ export class DriftRelocalizer {
   /** Register a high-confidence landmark for future revisit loop-closure checks */
   registerLandmark(
     id: string,
-    worldPos: THREE.Vector3,
-    normal: THREE.Vector3,
+    mapPosition: THREE.Vector3,
     pathDistM: number,
   ) {
     // Keep landmarks spaced at least 0.9m apart
     for (const lm of this.landmarks) {
-      if (lm.id === id || lm.position.distanceTo(worldPos) < 0.9) return;
+      if (lm.id === id || lm.position.distanceTo(mapPosition) < 0.9) return;
     }
     this.landmarks.push({
       id,
-      position: worldPos.clone(),
-      normal: normal.clone().normalize(),
+      position: mapPosition.clone(),
       recordedAtPathDist: pathDistM,
-      lastRelocalizedAt: this.elapsedSec,
+      lastRevisitedAt: this.elapsedSec,
+      wasNear: false,
+      left: false,
     });
   }
 
@@ -235,7 +241,7 @@ export class DriftRelocalizer {
     camera: THREE.Camera,
     isRealXR: boolean,
     pathDistM: number,
-    revisitedLockedPlaneHit?: { point: THREE.Vector3; planeCenter: THREE.Vector3 } | null,
+    getPlaneObservations?: () => PlaneAlignmentObservation[],
   ): MotionGateSnapshot {
     const safeDt = Math.max(0.004, Math.min(dt, 0.1));
     this.elapsedSec += safeDt;
@@ -279,42 +285,16 @@ export class DriftRelocalizer {
     const hasMeaningfulMotion =
       !fastTurningGated && (this.motionAccumDist >= 0.032 || this.motionAccumDeg >= 1.6);
 
-    // 1. Real WebXR Origin Anchor rigid-body sync (handles hardware SLAM loop closures)
-    if (isRealXR && this.originXbAnchorId && this.originInitialAnchorPos) {
-      this.syncWithOriginAnchor();
+    if (isRealXR && this.originXbAnchorId) {
+      const target = this.readAnchorCorrection();
+      if (target) this.correctFromAnchor(target, 1 - Math.exp(-6 * safeDt), 'origin-anchor');
     }
 
-    // 2. Revisit Loop-Closure check when returning to an already-mapped locked zone
-    if (!fastTurningGated && this.smoothedAngularDegPerSec < 28 && pathDistM >= MIN_LOOP_PATH_DIST_M) {
-      this.checkRevisitLoopClosure(_currPos, pathDistM, revisitedLockedPlaneHit ?? null);
+    _mapPos.copy(_currPos).applyMatrix4(_invMapMat.copy(this.mapRoot.matrixWorld).invert());
+    if (this.smoothedAngularDegPerSec < 28 && this.checkRevisit(_mapPos, pathDistM) &&
+        isRealXR && !this.originXbAnchorId && getPlaneObservations) {
+      this.alignRevisitedPlanes(getPlaneObservations());
     }
-
-    // 3. Smoothly apply MapRoot correction transform
-    this.currentCorrectionPos.x = THREE.MathUtils.damp(
-      this.currentCorrectionPos.x,
-      this.targetCorrectionPos.x,
-      6.0,
-      safeDt,
-    );
-    this.currentCorrectionPos.y = THREE.MathUtils.damp(
-      this.currentCorrectionPos.y,
-      this.targetCorrectionPos.y,
-      6.0,
-      safeDt,
-    );
-    this.currentCorrectionPos.z = THREE.MathUtils.damp(
-      this.currentCorrectionPos.z,
-      this.targetCorrectionPos.z,
-      6.0,
-      safeDt,
-    );
-    const yawDiff = Math.atan2(
-      Math.sin(this.targetCorrectionYaw - this.currentCorrectionYaw),
-      Math.cos(this.targetCorrectionYaw - this.currentCorrectionYaw),
-    );
-    this.currentCorrectionYaw += yawDiff * (1 - Math.exp(-6.0 * safeDt));
-
-    this.applyMapTransform();
 
     // Compute camera position expressed inside the corrected MapRoot coordinate frame
     _invMapMat.copy(this.mapRoot.matrixWorld).invert();
@@ -341,135 +321,137 @@ export class DriftRelocalizer {
     this.motionAccumDeg = 0;
   }
 
-  private syncWithOriginAnchor() {
-    if (!this.originXbAnchorId || !this.originInitialAnchorPos) return;
+  private readAnchorCorrection(): THREE.Matrix4 | undefined {
+    if (!this.originXbAnchorId || !this.mapToAnchor) return;
     try {
-      const pose = xb.world?.anchors?.getPose(this.originXbAnchorId);
-      if (!pose) return;
-
-      const p = pose.transform.position;
-      const o = pose.transform.orientation;
-      _anchorPos.set(p.x, p.y, p.z).applyMatrix4(this.inverseReferenceBasis);
-      _anchorQuat.set(o.x, o.y, o.z, o.w);
-      _anchorFwd.set(0, 0, -1).applyQuaternion(_anchorQuat).transformDirection(this.inverseReferenceBasis);
-      const liveYaw = Math.atan2(-_anchorFwd.x, -_anchorFwd.z);
-
-      const dx = _anchorPos.x - this.originInitialAnchorPos.x;
-      const dy = _anchorPos.y - this.originInitialAnchorPos.y;
-      const dz = _anchorPos.z - this.originInitialAnchorPos.z;
-      const dyaw = Math.atan2(
-        Math.sin(liveYaw - this.originInitialAnchorYaw),
-        Math.cos(liveYaw - this.originInitialAnchorYaw),
-      );
-
-      const errM = Math.hypot(dx, dz);
-      const errDeg = Math.abs(THREE.MathUtils.radToDeg(dyaw));
-
-      // Apply rigid correction whenever platform anchor shifts meaningfully
-      if (errM > 0.025 || errDeg > 0.8) {
-        this.targetCorrectionPos.set(dx, dy, dz);
-        this.targetCorrectionYaw = dyaw;
-        if (this.elapsedSec > this.relocalizedBadgeUntil) {
-          this.relocalizationCount++;
-          this.lastErrorMeters = errM;
-          this.lastErrorDeg = errDeg;
-          this.relocalizedBadgeUntil = this.elapsedSec + 2.8;
-          this.onRelocalized?.({
-            count: this.relocalizationCount,
-            lastErrorMeters: errM,
-            lastErrorDeg: errDeg,
-            lastTimestamp: this.elapsedSec,
-            reason: 'origin-anchor',
-          });
-        }
-      }
+      const pose = xb.world?.anchors?.getPose(this.originXbAnchorId, this.boundRefSpace ?? undefined);
+      if (!pose || pose.emulatedPosition) return;
+      return new THREE.Matrix4().fromArray(pose.transform.matrix).multiply(this.mapToAnchor)
+        .premultiply(this.inverseReferenceBasis);
     } catch {
       // Ignore transient anchor read failures
     }
   }
 
-  private checkRevisitLoopClosure(
-    cameraWorldPos: THREE.Vector3,
-    pathDistM: number,
-    revisitedLockedHit: { point: THREE.Vector3; planeCenter: THREE.Vector3 } | null,
-  ) {
+  private correctFromAnchor(target: THREE.Matrix4, amount: number, reason: 'origin-anchor' | 'manual') {
+    const position = new THREE.Vector3().setFromMatrixPosition(target);
+    const rotation = new THREE.Quaternion().setFromRotationMatrix(target);
+    const changed = position.distanceTo(this.targetCorrectionPos) > MIN_CORRECTION_METERS ||
+      rotation.angleTo(this.targetCorrectionRotation) > MIN_CORRECTION_RADIANS;
+    if (changed || reason === 'manual') {
+      this.targetCorrectionPos.copy(position);
+      this.targetCorrectionRotation.copy(rotation);
+    }
+    const beforeM = this.currentCorrectionPos.distanceTo(this.targetCorrectionPos);
+    const beforeAngle = this.currentCorrectionRotation.angleTo(this.targetCorrectionRotation);
+    if (beforeM < 1e-6 && beforeAngle < 1e-6) return false;
+    this.currentCorrectionPos.lerp(this.targetCorrectionPos, amount);
+    this.currentCorrectionRotation.slerp(this.targetCorrectionRotation, amount);
+    this.applyMapTransform();
+    if (changed || reason === 'manual') {
+      this.reportCorrection(reason, beforeM, beforeAngle,
+        this.currentCorrectionPos.distanceTo(this.targetCorrectionPos),
+        this.currentCorrectionRotation.angleTo(this.targetCorrectionRotation));
+    }
+    return true;
+  }
+
+  private checkRevisit(position: THREE.Vector3, pathDistM: number) {
+    let revisited = false;
     for (const lm of this.landmarks) {
-      const traveledSinceRecord = pathDistM - lm.recordedAtPathDist;
-      const timeSinceLast = this.elapsedSec - lm.lastRelocalizedAt;
-      if (traveledSinceRecord < MIN_LOOP_PATH_DIST_M || timeSinceLast < RELOCALIZE_COOLDOWN_SEC) {
-        continue;
-      }
-
-      const distToCam = Math.hypot(
-        cameraWorldPos.x - lm.position.x,
-        cameraWorldPos.z - lm.position.z,
-      );
-      const lookingAtLocked =
-        revisitedLockedHit !== null &&
-        revisitedLockedHit.point.distanceTo(lm.position) < 1.6;
-
-      if (distToCam <= REVISIT_LANDMARK_RADIUS_M || lookingAtLocked) {
-        lm.lastRelocalizedAt = this.elapsedSec;
-        // Converge any accumulated map correction smoothly to locked ground truth
-        const residualM = Math.hypot(
-          this.targetCorrectionPos.x - this.currentCorrectionPos.x,
-          this.targetCorrectionPos.z - this.currentCorrectionPos.z,
-        );
-        const residualDeg = Math.abs(
-          THREE.MathUtils.radToDeg(this.targetCorrectionYaw - this.currentCorrectionYaw),
-        );
-        this.lastErrorMeters = Math.max(0.01, residualM);
-        this.lastErrorDeg = Math.max(0.2, residualDeg);
-        this.relocalizationCount++;
-        this.relocalizedBadgeUntil = this.elapsedSec + 2.8;
-        this.onRelocalized?.({
-          count: this.relocalizationCount,
-          lastErrorMeters: this.lastErrorMeters,
-          lastErrorDeg: this.lastErrorDeg,
-          lastTimestamp: this.elapsedSec,
-          reason: 'loop-closure',
-        });
-        break;
+      const distance = Math.hypot(position.x - lm.position.x, position.z - lm.position.z);
+      if (distance > REVISIT_LANDMARK_RADIUS_M + 0.25 && lm.wasNear) lm.left = true;
+      if (distance > REVISIT_LANDMARK_RADIUS_M) continue;
+      lm.wasNear = true;
+      if (lm.left && pathDistM - lm.recordedAtPathDist >= MIN_LOOP_PATH_DIST_M &&
+          this.elapsedSec - lm.lastRevisitedAt >= RELOCALIZE_COOLDOWN_SEC) {
+        lm.left = false;
+        lm.lastRevisitedAt = this.elapsedSec;
+        this.onRevisit?.(lm.id);
+        revisited = true;
       }
     }
+    return revisited;
+  }
+
+  private alignRevisitedPlanes(observations: PlaneAlignmentObservation[]) {
+    const planes = observations.map(plane => {
+      const point = plane.xrPoint.clone().applyMatrix4(this.inverseReferenceBasis);
+      const normal = plane.xrNormal.clone().transformDirection(this.inverseReferenceBasis);
+      if (plane.mapNormal.clone().applyQuaternion(this.currentCorrectionRotation).dot(normal) < 0) normal.negate();
+      return { ...plane, point, normal };
+    });
+    const floor = planes.find(plane => plane.category === 'floor' && Math.abs(plane.normal.y) > 0.96);
+    const wall = planes.find(plane => plane.category === 'wall' && Math.abs(plane.normal.y) < 0.20);
+    const otherWall = wall && planes.find(plane => plane.category === 'wall' && Math.abs(plane.normal.y) < 0.20 &&
+      Math.abs(plane.normal.dot(wall.normal)) < 0.76 && Math.abs(plane.mapNormal.dot(wall.mapNormal)) < 0.76);
+    if (!floor || !wall || !otherWall) return;
+    const yaw = Math.atan2(wall.mapNormal.z * wall.normal.x - wall.mapNormal.x * wall.normal.z,
+      wall.mapNormal.x * wall.normal.x + wall.mapNormal.z * wall.normal.z);
+    const rotation = new THREE.Quaternion().setFromAxisAngle(UP, yaw);
+    const angleChange = this.currentCorrectionRotation.angleTo(rotation);
+    if (angleChange > THREE.MathUtils.degToRad(15)) return;
+
+    const constraints = [floor, wall, otherWall];
+    const [a, b, c] = constraints.map(plane => plane.normal);
+    const normals = new THREE.Matrix3().set(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+    if (Math.abs(normals.determinant()) < 0.5) return;
+    const distances = constraints.map(plane => plane.normal.dot(plane.point.clone().sub(
+      plane.mapPoint.clone().applyQuaternion(rotation),
+    )));
+    const position = new THREE.Vector3(distances[0], distances[1], distances[2]).applyMatrix3(normals.invert());
+    const shift = this.currentCorrectionPos.distanceTo(position);
+    if (shift > 0.5 || (shift < MIN_CORRECTION_METERS && angleChange < MIN_CORRECTION_RADIANS)) return;
+
+    const residual = (translation: THREE.Vector3, orientation: THREE.Quaternion) => {
+      let meters = 0;
+      let angle = 0;
+      for (const plane of planes) {
+        const mapped = plane.mapPoint.clone().applyQuaternion(orientation).add(translation);
+        meters = Math.max(meters, Math.abs(plane.normal.dot(mapped.sub(plane.point))));
+        angle = Math.max(angle, plane.mapNormal.clone().applyQuaternion(orientation).angleTo(plane.normal));
+      }
+      return { meters, angle };
+    };
+    const before = residual(this.currentCorrectionPos, this.currentCorrectionRotation);
+    const after = residual(position, rotation);
+    const angularTolerance = THREE.MathUtils.degToRad(4);
+    if (after.meters > 0.04 || after.angle > angularTolerance ||
+        after.meters / 0.04 + after.angle / angularTolerance >= before.meters / 0.04 + before.angle / angularTolerance) return;
+    this.currentCorrectionPos.copy(position);
+    this.currentCorrectionRotation.copy(rotation);
+    this.targetCorrectionPos.copy(position);
+    this.targetCorrectionRotation.copy(rotation);
+    this.applyMapTransform();
+    this.reportCorrection('loop-closure', before.meters, before.angle, after.meters, after.angle);
+  }
+
+  private reportCorrection(reason: RelocalizationEventInfo['reason'], beforeM: number, beforeAngle: number, afterM: number, afterAngle: number) {
+    this.relocalizationCount++;
+    this.lastErrorMeters = beforeM;
+    this.lastErrorDeg = THREE.MathUtils.radToDeg(beforeAngle);
+    this.relocalizedBadgeUntil = this.elapsedSec + 2.8;
+    this.onRelocalized?.({
+      count: this.relocalizationCount,
+      lastErrorMeters: beforeM,
+      lastErrorDeg: this.lastErrorDeg,
+      remainingErrorMeters: afterM,
+      remainingErrorDeg: THREE.MathUtils.radToDeg(afterAngle),
+      lastTimestamp: this.elapsedSec,
+      reason,
+    });
   }
 
   /**
    * Manual one-tap recalibration: snaps/re-aligns map drift against the
    * Origin Reference Anchor (in WebXR) or zero-centers accumulated drift.
    */
-  recalibrateNow(camera: THREE.Camera): RelocalizationEventInfo {
-    const prevErrM = this.currentCorrectionPos.length();
-    const prevErrDeg = Math.abs(THREE.MathUtils.radToDeg(this.currentCorrectionYaw));
-
-    if (this.originXbAnchorId && this.originInitialAnchorPos) {
-      this.syncWithOriginAnchor();
-    } else {
-      // Snap map correction cleanly back to ground-truth world origin
-      this.targetCorrectionPos.set(0, 0, 0);
-      this.targetCorrectionYaw = 0;
-      this.currentCorrectionPos.set(0, 0, 0);
-      this.currentCorrectionYaw = 0;
-      this.applyMapTransform();
-    }
-
+  recalibrateNow(camera: THREE.Camera) {
     camera.getWorldPosition(this.prevPos);
     camera.getWorldQuaternion(this.prevQuat);
     this.smoothedAngularDegPerSec = 0;
-    this.relocalizationCount++;
-    this.lastErrorMeters = prevErrM;
-    this.lastErrorDeg = prevErrDeg;
-    this.relocalizedBadgeUntil = this.elapsedSec + 2.8;
-
-    const info: RelocalizationEventInfo = {
-      count: this.relocalizationCount,
-      lastErrorMeters: prevErrM,
-      lastErrorDeg: prevErrDeg,
-      lastTimestamp: this.elapsedSec,
-      reason: 'manual',
-    };
-    this.onRelocalized?.(info);
-    return info;
+    const target = this.readAnchorCorrection();
+    return target ? this.correctFromAnchor(target, 1, 'manual') : false;
   }
 
   isRecentlyRelocalized(): boolean {
@@ -490,6 +472,7 @@ export class DriftRelocalizer {
   }
 
   reset() {
+    this.anchorGeneration++;
     if (this.originXbAnchorId) {
       try {
         xb.world?.anchors?.delete(this.originXbAnchorId);
@@ -499,13 +482,12 @@ export class DriftRelocalizer {
     }
     this.originXbAnchorId = null;
     this.originPosition = null;
-    this.originInitialAnchorPos = null;
-    this.originInitialAnchorYaw = 0;
+    this.mapToAnchor = undefined;
     this.landmarks.length = 0;
     this.targetCorrectionPos.set(0, 0, 0);
     this.currentCorrectionPos.set(0, 0, 0);
-    this.targetCorrectionYaw = 0;
-    this.currentCorrectionYaw = 0;
+    this.targetCorrectionRotation.identity();
+    this.currentCorrectionRotation.identity();
     this.referenceBasis.identity();
     this.inverseReferenceBasis.identity();
     this.applyMapTransform();
@@ -514,6 +496,9 @@ export class DriftRelocalizer {
     this.lastErrorDeg = 0;
     this.relocalizedBadgeUntil = -1;
     this.hasPrevPose = false;
+    this.smoothedAngularDegPerSec = 0;
+    this.smoothedLinearMps = 0;
+    this.elapsedSec = 0;
     this.motionAccumDist = 0;
     this.motionAccumDeg = 0;
   }
