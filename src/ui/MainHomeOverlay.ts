@@ -7,6 +7,7 @@ import type {
   SlamTelemetry,
 } from '../types.ts';
 import { renderSlamMap2D } from './SlamMapCanvasRenderer.ts';
+import { ScanRecordPanel } from './ScanRecordPanel.ts';
 
 export interface MainHomeCallbacks {
   onGridOpacityChange: (opacity: number) => void;
@@ -51,6 +52,7 @@ export class MainHomeOverlay {
   private readonly statReloc: HTMLSpanElement;
   private readonly anchorList: HTMLDivElement;
   private isBusy = false;
+  private readonly records = new ScanRecordPanel();
 
   constructor(
     initialOpacity: number,
@@ -254,7 +256,7 @@ export class MainHomeOverlay {
     mapCard.append(mapTitle, canvasWrap, statsGrid, this.anchorList);
 
     grid.append(settingsCard, mapCard);
-    shell.append(header, this.finishBanner, grid);
+    shell.append(header, this.finishBanner, grid, this.records.element);
     this.root.appendChild(shell);
     this.root.addEventListener('beforexrselect', (e) => {
       e.preventDefault();
@@ -295,6 +297,12 @@ export class MainHomeOverlay {
 
   setVisible(visible: boolean) {
     this.root.classList.toggle('is-hidden', !visible);
+    if (visible) void this.records.refresh();
+    else this.records.closeReplay();
+  }
+
+  refreshScanRecords() {
+    void this.records.refresh();
   }
 
   setBusy(busy: boolean, label?: string) {
@@ -315,10 +323,11 @@ export class MainHomeOverlay {
     trail: readonly THREE.Vector3[],
     anchors: AnchorPinSnapshot[],
     edges?: readonly EdgeSegment2D[],
+    observations?: readonly THREE.Vector3[],
   ) {
     const isFinished = t.screenState === 'finished';
     const hasMapData =
-      planes.length > 0 || trail.length > 1 || anchors.length > 0 || (edges?.length ?? 0) > 0;
+      planes.length > 0 || trail.length > 1 || anchors.length > 0 || (edges?.length ?? 0) > 0 || (observations?.length ?? 0) > 0;
 
     this.finishBanner.classList.toggle('is-hidden', !isFinished);
 
@@ -380,6 +389,7 @@ export class MainHomeOverlay {
         showAnchorNumbers: true,
       },
       edges,
+      observations,
     );
 
     // Anchor summary rows
@@ -406,6 +416,7 @@ export class MainHomeOverlay {
   }
 
   dispose() {
+    this.records.dispose();
     this.root.remove();
   }
 }
