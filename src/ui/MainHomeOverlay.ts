@@ -1,3 +1,4 @@
+import { formatFirst } from '../slam/ScanMeasurements.ts';
 import * as THREE from 'three';
 import type {
   AnchorPinSnapshot,
@@ -339,6 +340,19 @@ export class MainHomeOverlay {
       planes.length > 0 || trail.length > 1 || anchors.length > 0 || (edges?.length ?? 0) > 0 || (observations?.length ?? 0) > 0;
 
     this.finishBanner.classList.toggle('is-hidden', !isFinished);
+    const m = t.scanMeasurements;
+    if (isFinished && m) {
+      const wall = m.largestWall60 === null ? '미측정' : m.largestWall60.toFixed(2) + '㎡';
+      const depth = m.options.depth ? 'ON · ' + m.depthStatus : 'OFF';
+      this.finishBanner.style.whiteSpace = 'pre-line';
+      this.finishBanner.textContent = [
+        (m.simulator ? '시뮬레이터 결과' : 'AR 스캔 결과') + ' · 빌드 ' + (m.buildId ?? '미확인'),
+        '깊이 융합 ' + depth + ' / 상세 기록 ' + m.recordingStatus,
+        '중앙 FPS ' + (m.medianFps?.toFixed(1) ?? '미측정') + ' / 60초 최대 연결 벽 ' + wall,
+        '첫 바닥 ' + formatFirst(m.first.nativeFloor, m.first.depthFloor) +
+          ' / 첫 벽 ' + formatFirst(m.first.nativeWall, m.first.depthWall),
+      ].join('\n');
+    }
 
     const orientLabel = window.innerWidth >= window.innerHeight ? '가로 화면' : '세로 화면';
     this.metaLabel.textContent = t.webxrSupported

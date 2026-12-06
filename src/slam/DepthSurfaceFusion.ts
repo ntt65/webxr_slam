@@ -3,7 +3,7 @@ import clipping, { type MultiPolygon, type Pair, type Polygon } from 'polygon-cl
 import type { PlaneCategory, SlamPlaneSnapshot } from '../types.ts';
 
 export const fusionSettings = {
-  revision: 1, cellSize: 0.08, poseSpacing: 0.10, requiredViews: 3,
+  revision: 2, cellSize: 0.08, poseSpacing: 0.10, requiredViews: 3,
   normalDegrees: 15, maxResidual: 0.05, minCells: 12, maxCells: 30000,
 } as const;
 
@@ -72,9 +72,14 @@ function polygonArea(polygon: Polygon) {
 // Union horizontal runs of observed cells. Gaps remain holes or separate polygons.
 function cellFootprint(cells: Iterable<[string, Cell]>) {
   const rows = new Map<number, number[]>();
-  for (const [key, cell] of cells) {
-    if (cell.poses.length < settings.requiredViews) continue;
+  const observations = cells instanceof Map ? cells : new Map(cells);
+  const confirmed = (x: number, y: number) => (observations.get(x + ',' + y)?.poses.length ?? 0) >= settings.requiredViews;
+  for (const [key, cell] of observations) {
+    if (cell.poses.length < settings.requiredViews - 1) continue;
     const [x, y] = key.split(',').map(Number);
+    if (cell.poses.length < settings.requiredViews &&
+        !(confirmed(x - 1, y) && confirmed(x + 1, y)) &&
+        !(confirmed(x, y - 1) && confirmed(x, y + 1))) continue;
     const row = rows.get(y) ?? [];
     row.push(x);
     rows.set(y, row);
@@ -93,17 +98,44 @@ function cellFootprint(cells: Iterable<[string, Cell]>) {
   return runs.length ? clipping.union(runs) : [];
 }
 
-function projectNative(layer: Layer, planes: readonly SlamPlaneSnapshot[]) {
-  const masks: MultiPolygon = [];
-  for (const plane of planes) {
-    if ((plane.orientation === 'vertical') !== (layer.normal.y === 0)) continue;
-    const points = plane.worldPolygon;
-    if (!points.every(p => Math.abs(layer.normal.dot(p) - layer.offset) <= settings.maxResidual)) continue;
-    if (Math.abs(polygonNormal(points).dot(layer.normal)) < cosAngle) continue;
-    const rings = [plane.worldPolygon, ...(plane.holes ?? [])].map(ring => ring.map((p): Pair => [layer.u.dot(p), layer.v.dot(p)]));
-    if (rings[0].length >= 3) masks.push(rings);
+// Clip the projection to the strip where BOTH measured planes agree in map space.
+function supportedMask(layer: Layer, plane: SlamPlaneSnapshot): MultiPolygon {
+  if ((plane.orientation === 'vertical') !== (layer.normal.y === 0) || plane.worldPolygon.length < 3) return [];
+  const normal = polygonNormal(plane.worldPolygon);
+  if (Math.abs(normal.dot(layer.normal)) < cosAngle) return [];
+  const distances = plane.worldPolygon.map(p => layer.normal.dot(p) - layer.offset);
+  if (distances.every(d => d > settings.maxResidual) || distances.every(d => d < -settings.maxResidual)) return [];
+  const rings: Polygon = [plane.worldPolygon, ...(plane.holes ?? [])].map(ring =>
+    ring.map((p): Pair => [layer.u.dot(p), layer.v.dot(p)]));
+  if (distances.every(d => Math.abs(d) <= settings.maxResidual)) return [rings];
+
+  // In layer coordinates the separation of two planes is affine. Clip a bounding
+  // rectangle first, then intersect the original polygon so concavities and holes survive.
+  let xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity;
+  for (const [x, y] of rings[0]) {
+    xMin = Math.min(xMin, x); xMax = Math.max(xMax, x);
+    yMin = Math.min(yMin, y); yMax = Math.max(yMax, y);
   }
-  return masks;
+  const scale = layer.normal.dot(layer.basisNormal) / normal.dot(layer.basisNormal);
+  const a = layer.normal.dot(layer.u) - scale * normal.dot(layer.u);
+  const b = layer.normal.dot(layer.v) - scale * normal.dot(layer.v);
+  const c = scale * normal.dot(plane.worldPolygon[0]) - layer.offset;
+  let strip: Pair[] = [[xMin,yMin], [xMax,yMin], [xMax,yMax], [xMin,yMax]];
+  for (const sign of [-1, 1]) {
+    const clipped: Pair[] = [];
+    for (let i = 0; i < strip.length; i++) {
+      const p = strip[i], q = strip[(i + 1) % strip.length];
+      const dp = sign * (a*p[0] + b*p[1] + c) - settings.maxResidual;
+      const dq = sign * (a*q[0] + b*q[1] + c) - settings.maxResidual;
+      if (dp <= 0) clipped.push(p);
+      if ((dp < 0 && dq > 0) || (dp > 0 && dq < 0)) {
+        const t = dp / (dp - dq);
+        clipped.push([p[0] + t*(q[0]-p[0]), p[1] + t*(q[1]-p[1])]);
+      }
+    }
+    strip = clipped;
+  }
+  return strip.length >= 3 ? clipping.intersection(rings, [strip]) : [];
 }
 
 function polygonNormal(points: readonly THREE.Vector3[]) {
@@ -235,7 +267,7 @@ export class DepthSurfaceFusion {
     for (const layer of this.layers) layer.nativeKey = undefined;
   }
 
-  ingest(grid: DepthGrid) {
+  ingest(grid: Omit<DepthGrid, 'millimeters'> & { millimeters: ArrayLike<number> }) {
     const { width, height, millimeters } = grid;
     const [offsetX, offsetY] = grid.sampleOffset ?? [0.5, 0.5];
     const inverseProjection = new THREE.Matrix4().fromArray(grid.projection).invert();
@@ -257,7 +289,10 @@ export class DepthSurfaceFusion {
         if (!z || !right || !below || Math.max(z, right, below) - Math.min(z, right, below) > 40 + 0.04 * z) continue;
         const point = this.points[i];
         if (!Number.isFinite(point.x + point.y + point.z)) continue;
-        this.normal.subVectors(this.points[i + 1], point).cross(this.edge.subVectors(this.points[i + width], point));
+        const limit = 0.04 * z + 40;
+        const left = x > 0 && Math.abs(millimeters[i - 1] - z) < limit ? i - 1 : i;
+        const above = y > 0 && Math.abs(millimeters[i - width] - z) < limit ? i - width : i;
+        this.normal.subVectors(this.points[i + 1], this.points[left]).cross(this.edge.subVectors(this.points[i + width], this.points[above]));
         if (this.normal.lengthSq() < 1e-12) continue;
         const layer = this.layerFor(point, this.normal.normalize());
         if (!layer) continue;
@@ -285,7 +320,7 @@ export class DepthSurfaceFusion {
         observed.add(layer);
         if (cell.poses.length < settings.requiredViews && cell.poses.every(p => p.distanceToSquared(camera) >= settings.poseSpacing ** 2)) {
           cell.poses.push(camera);
-          if (cell.poses.length === settings.requiredViews) layer.dirty = true;
+          if (cell.poses.length >= settings.requiredViews - 1) layer.dirty = true;
         }
       }
     }
@@ -309,14 +344,10 @@ export class DepthSurfaceFusion {
 
   patches(native: readonly SlamPlaneSnapshot[], nativeVersion: number) {
     const result: DepthPatch[] = [];
-    const floors = native.filter(p => p.category === 'floor');
-    const floorHeight = floors.length ? Math.min(...floors.map(p => p.worldPolygon[0].y)) : undefined;
     const visible = [...native];
     let priorChanged = false;
     for (const layer of this.layers) {
-      const category: PlaneCategory = layer.normal.y === 0 ? 'wall' :
-        floorHeight !== undefined && Math.abs(layer.origin.y - floorHeight) < 0.12 ? 'floor' : 'horizontal';
-      const key = nativeVersion + ':' + category;
+      const key = String(nativeVersion);
       const needsFootprint = layer.dirty;
       if (layer.dirty) {
         const cells = cellFootprint(layer.cells);
@@ -324,10 +355,23 @@ export class DepthSurfaceFusion {
         layer.footprint = shape.filter(poly => polygonArea(poly) >= settings.minCells * cellSize ** 2);
       }
       if (needsFootprint || priorChanged || layer.nativeKey !== key) {
-        const masks = layer.footprint.length ? projectNative(layer, visible) : [];
-        const maskKey = category + JSON.stringify(masks);
+        const masks: MultiPolygon = [], floorMasks: MultiPolygon = [];
+        if (layer.footprint.length) {
+          for (const plane of visible) {
+            const mask = supportedMask(layer, plane);
+            masks.push(...mask);
+            if (plane.category === 'floor' && native.includes(plane)) floorMasks.push(...mask);
+          }
+        }
+        const categories: PlaneCategory[] = layer.footprint.map(component => {
+          if (!layer.normal.y) return 'wall';
+          const overlap = floorMasks.length ? clipping.intersection(component, floorMasks) : [];
+          return overlap.some(p => polygonArea(p) >= 2 * cellSize ** 2) ? 'floor' : 'horizontal';
+        });
+        const maskKey = JSON.stringify([categories, masks]);
         if (needsFootprint || maskKey !== layer.maskKey) {
-          const polygons = masks.length ? clipping.difference(layer.footprint, masks) : layer.footprint;
+          const polygons = layer.footprint.flatMap((component, i) =>
+            (masks.length ? clipping.difference(component, masks) : [component]).map(polygon => ({ polygon, category: categories[i] })));
           let hits = 0, error = 0, support = layer.archivedSupport;
           for (const cell of layer.cells.values()) {
             if (cell.poses.length < settings.requiredViews) continue;
@@ -338,7 +382,7 @@ export class DepthSurfaceFusion {
           const rms = Math.sqrt(error / Math.max(1, hits));
           const areaScale = new THREE.Vector3().setFromMatrixColumn(layer.matrix, 0).length();
           layer.patches = [];
-          for (const [index, polygon] of polygons.entries()) {
+          for (const [index, { polygon, category }] of polygons.entries()) {
             const areaM2 = polygonArea(polygon) * areaScale;
             if (areaM2 < settings.minCells * cellSize ** 2) continue;
             const matrix = layer.matrix.clone();

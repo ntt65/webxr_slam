@@ -2,7 +2,8 @@ import { fusionSettings } from './DepthSurfaceFusion.ts';
 import type { SurfaceSample } from './SurfaceObservationMapper.ts';
 import type { SlamPlaneSnapshot, SlamTelemetry } from '../types.ts';
 
-declare const __SCAN_BUILD_ID__: string;
+import { scanBuildId, type ScanOptions } from './ScanOptions.ts';
+import type { ScanMeasurementSnapshot } from './ScanMeasurements.ts';
 
 const DATABASE_NAME = 'spatial-slam-recordings';
 const MAX_SCAN_BYTES = 16 * 1024 * 1024;
@@ -51,6 +52,8 @@ export interface ScanRecordSummary {
   origin: string;
   appBuildId: string | null;
   enabledFeatures: readonly string[] | null;
+  scanOptions?: ScanOptions;
+  measurements?: ScanMeasurementSnapshot;
   sampleIntervalMs: number;
   frameCount: number;
   eventCount: number;
@@ -197,10 +200,6 @@ export class ScanRecorder {
   private readonly meshes = new WeakMap<object, SurfaceVersion>();
   private surfaceSequence = 0;
   private lastSampleAt = -Infinity;
-  private previousFrameAt: number | undefined;
-  private readonly frameIntervals = new Uint32Array(1001);
-  private intervalCount = 0;
-  private firstWallMs?: number;
   private depthInputComplete = true;
   private recordedNative?: readonly SlamPlaneSnapshot[];
   private pending: string[] = [];
@@ -216,7 +215,8 @@ export class ScanRecorder {
   constructor(
     mode: SlamTelemetry['mode'],
     session: XRSession | undefined,
-    private readonly onStatus: (message: string) => void,
+    private readonly onStatus: (message: string, status: string) => void,
+    options?: ScanOptions,
   ) {
     const now = new Date().toISOString();
     const features = (session as (XRSession & { enabledFeatures?: readonly string[] }) | undefined)?.enabledFeatures;
@@ -233,7 +233,8 @@ export class ScanRecorder {
       error: null,
       browser: navigator.userAgent,
       origin: location.origin,
-      appBuildId: document.querySelector<HTMLMetaElement>('meta[name="app-build-id"]')?.content ?? (typeof __SCAN_BUILD_ID__ === 'string' ? __SCAN_BUILD_ID__ : null),
+      appBuildId: scanBuildId(),
+      scanOptions: options,
       enabledFeatures: features ? Array.from(features) : null,
       sampleIntervalMs: 100,
       frameCount: 0,
@@ -247,7 +248,7 @@ export class ScanRecorder {
     this.timer = window.setInterval(() => this.flush(), 1000);
     activeRecordIds.add(this.summary.id);
     this.queueWrite({ ...this.summary }, undefined, 0, true);
-    this.onStatus('스캔 기록 저장 중');
+    this.onStatus('스캔 기록 저장 중', 'ON');
     this.recordEvent('start');
   }
 
@@ -272,7 +273,7 @@ export class ScanRecorder {
     const message = error instanceof Error ? error.message : String(error);
     this.summary.status = 'error';
     this.summary.error = message;
-    this.onStatus(`스캔 기록 중단 · ${message}`);
+    this.onStatus(`스캔 기록 중단 · ${message}`, '저장 오류');
     // Keep the summary consistent with the last transaction that reached storage.
     const failedSummary: ScanRecordSummary = {
       ...this.lastCommitted,
@@ -314,12 +315,11 @@ export class ScanRecorder {
     this.summary.status = 'interrupted';
     this.summary.error = '기록 크기 또는 저장 대기 한도에 도달했습니다.';
     this.summary.endedAt = new Date().toISOString();
-    this.onStatus('기록 한도 도달 · 저장된 구간을 홈에서 내보낼 수 있습니다');
+    this.onStatus('기록 한도 도달 · 저장된 구간을 홈에서 내보낼 수 있습니다', '한도 도달');
     this.queueWrite({ ...this.summary });
   }
 
   recordEvent(name: string, detail?: unknown) {
-    if (name === 'map-reset') this.firstWallMs = undefined;
     if (this.append({ type: 'event', elapsedMs: performance.now() - this.started, name, detail })) {
       this.summary.eventCount++;
       return true;
@@ -327,7 +327,9 @@ export class ScanRecorder {
     return false;
   }
 
-  recordDepthSample(sample: SurfaceSample, native?: readonly SlamPlaneSnapshot[]) {
+  get wantsDepthInput() { return !this.stopped && this.depthInputComplete; }
+
+  recordDepthSample(sample: SurfaceSample, native?: readonly SlamPlaneSnapshot[], gridsJson?: string) {
     if (this.stopped) return;
     if (sample.depthError) this.recordEvent('depth-error', { name: sample.depthError });
     if (sample.hits.length) this.recordEvent('supplemental-samples', { source: 'hit-test', millimeters: sample.hits });
@@ -336,9 +338,13 @@ export class ScanRecorder {
     const masks = native && native !== this.recordedNative ? native.map(plane => ({
       category: plane.category, orientation: plane.orientation, polygon: plane.worldPolygon.map(point => point.toArray()),
     })) : undefined;
-    const text = JSON.stringify({ type: 'event', elapsedMs: performance.now() - this.started, name: 'depth-input',
-      detail: { timeMs: sample.timeMs, grids: sample.grids, native: masks } });
-    const bytes = encoder.encode(text).byteLength + 1;
+    const elapsedMs = performance.now() - this.started;
+    const detail = JSON.stringify({ timeMs: sample.timeMs, native: masks });
+    const prefix = `{"type":"event","elapsedMs":${elapsedMs},"name":"depth-input","detail":${detail.slice(0, -1)},"grids":`;
+    const grids = gridsJson ?? JSON.stringify(sample.grids);
+    const text = prefix + grids + '}}';
+    // Depth grids contain fixed ASCII field names and numbers. Only the envelope needs encoding.
+    const bytes = encoder.encode(prefix).byteLength + grids.length + 3;
     if (this.summary.bytes + this.pendingBytes + bytes >= MAX_SCAN_BYTES / 2 ||
         this.queuedBytes + this.pendingBytes + bytes >= MAX_QUEUE_BYTES / 2) {
       this.depthInputComplete = false;
@@ -351,15 +357,6 @@ export class ScanRecorder {
     }
   }
 
-  private medianFps() {
-    if (!this.intervalCount) return null;
-    let count = 0;
-    for (let ms = 1; ms < this.frameIntervals.length; ms++) {
-      count += this.frameIntervals[ms];
-      if (count * 2 >= this.intervalCount) return 1000 / ms;
-    }
-    return null;
-  }
 
   private version(object: object, changedAt: number | undefined, versions: WeakMap<object, SurfaceVersion>) {
     let version = versions.get(object);
@@ -378,21 +375,19 @@ export class ScanRecorder {
   captureFrame(
     frame: XRFrame | null | undefined,
     referenceSpace: XRReferenceSpace | null,
-    telemetry: SlamTelemetry,
+    telemetrySource: SlamTelemetry | (() => SlamTelemetry),
     mapTransform: readonly number[],
+    frameIntervalMs: number | null = null,
   ) {
     const elapsedMs = performance.now() - this.started;
-    const frameIntervalMs = this.previousFrameAt === undefined ? null : elapsedMs - this.previousFrameAt;
-    if (frame && frameIntervalMs && frameIntervalMs > 0) {
-      this.frameIntervals[Math.max(1, Math.min(1000, Math.round(frameIntervalMs)))]++;
-      this.intervalCount++;
-    }
-    this.previousFrameAt = elapsedMs;
-    if (this.firstWallMs === undefined && telemetry.wallCount > 0) this.firstWallMs = elapsedMs;
+    if (this.stopped) return;
     const intervalMs = !this.depthInputComplete && this.summary.bytes >= MAX_SCAN_BYTES * 0.75 ? 1000 : this.summary.sampleIntervalMs;
-    if (this.stopped || elapsedMs - this.lastSampleAt < intervalMs) return;
+    if (elapsedMs - this.lastSampleAt < intervalMs) return;
     this.lastSampleAt = elapsedMs;
     try {
+      const telemetry = typeof telemetrySource === 'function' ? telemetrySource() : telemetrySource;
+      const first = telemetry.scanMeasurements?.first;
+      const firstWall = Math.min(first?.nativeWall ?? Infinity, first?.depthWall ?? Infinity);
       const source = frame as (XRFrame & ObservationFrame) | null | undefined;
       const viewer = frame && referenceSpace ? frame.getViewerPose(referenceSpace) : null;
       const nativePlanes = source?.detectedPlanes;
@@ -474,8 +469,9 @@ export class ScanRecorder {
           anchorCount: telemetry.anchorCount,
           scanDiagnostics: telemetry.scanDiagnostics,
           coverage: telemetry.coverage,
-          medianFps: this.medianFps(),
-          firstWallMs: this.firstWallMs,
+          medianFps: telemetry.scanMeasurements?.medianFps ?? null,
+          firstWallMs: Number.isFinite(firstWall) ? firstWall : undefined,
+          scanMeasurements: telemetry.scanMeasurements,
         },
       })) {
         this.summary.frameCount++;
@@ -493,7 +489,7 @@ export class ScanRecorder {
   flush() {
     if (this.failed || this.pending.length === 0) return this.writeTail;
     const payload = `[${this.pending.join(',')}]`;
-    const bytes = encoder.encode(payload).byteLength;
+    const bytes = this.pendingBytes + 1; // Entries already include one byte each for a comma; add the remaining bracket.
     const chunk: ScanChunk = { scanId: this.summary.id, sequence: this.summary.chunkCount++, payload };
     this.pending = [];
     this.pendingBytes = 0;
@@ -503,7 +499,8 @@ export class ScanRecorder {
     return this.writeTail;
   }
 
-  async finish(reason = 'session-end') {
+  async finish(reason = 'session-end', measurements?: ScanMeasurementSnapshot) {
+    if (measurements) this.summary.measurements = measurements;
     if (!this.stopped && this.recordEvent('end', { reason })) {
       this.stopped = true;
       window.clearInterval(this.timer);
@@ -515,6 +512,6 @@ export class ScanRecorder {
     }
     await this.writeTail;
     activeRecordIds.delete(this.summary.id);
-    if (!this.failed && this.summary.status === 'completed') this.onStatus('스캔 기록 저장 완료');
+    if (!this.failed && this.summary.status === 'completed') this.onStatus('스캔 기록 저장 완료', 'ON');
   }
 }
