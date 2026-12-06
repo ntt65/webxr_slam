@@ -230,7 +230,7 @@ export class ScanRecordPanel {
       this.list.replaceChildren();
       this.message.textContent = records.length > 0
         ? '기록을 JSON으로 내보내 개발 시 관측 데이터와 앱 처리 결과를 비교할 수 있습니다.'
-        : 'AR 스캔을 시작하면 이 기기에 관측 기록을 자동 저장합니다.';
+        : '설정에서 상세 스캔 기록을 켜면 다음 스캔부터 이 기기에 저장합니다.';
       for (const record of records) {
         const row = document.createElement('div');
         row.className = 'slam-record-row';

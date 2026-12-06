@@ -1,3 +1,4 @@
+import { liveMetrics } from '../slam/ScanMeasurements.ts';
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
 import type { SlamTelemetry } from '../types.ts';
@@ -196,7 +197,7 @@ export class SpatialControlCard {
     this.statusText.text = `SLAM: ${t.trackingState}`;
     this.statusText.style.color = colorMap[t.trackingState];
 
-    this.metricsText.text = `Planes: ${t.planeCount} (W:${t.wallCount} S:${t.stepCount}) · Edges: ${t.edgeSegmentCount} · ${t.totalAreaM2.toFixed(1)} m²\n${this.recordingStatus}`;
+    this.metricsText.text = `Planes: ${t.planeCount} (W:${t.wallCount} S:${t.stepCount}) · Edges: ${t.edgeSegmentCount} · ${t.totalAreaM2.toFixed(1)} m²\n${this.recordingStatus}  ${t.scanMeasurements ? liveMetrics(t.scanMeasurements) : ''}`;
 
     const p = t.cameraPosition;
     const fx = (v: number) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2));

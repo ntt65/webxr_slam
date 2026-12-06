@@ -115,6 +115,21 @@ describe('persistent scan recordings', () => {
     expect(replay.frames[0].depthInputs[0]?.grids[0]).toEqual(grid);
   });
 
+  it('builds detailed telemetry only on sampled frames and exports the worker-encoded depth grid', async () => {
+    const recorder = new ScanRecorder('webxr', undefined, vi.fn());
+    const { frame } = observationFrame();
+    const details = vi.fn(() => telemetry);
+    const grid = { width: 2, height: 2, projection: identity, view: identity, map: identity, millimeters: [0, 250, 1000, 8000] };
+    recorder.recordDepthSample({ timeMs: 30, grids: [], hits: [] }, [], JSON.stringify([grid]));
+    recorder.captureFrame(frame, referenceSpace, details, identity, null);
+    recorder.captureFrame(frame, referenceSpace, details, identity, 16);
+    expect(details).toHaveBeenCalledTimes(1);
+    await recorder.finish();
+    const [record] = await listScanRecords();
+    const replay = new ScanRecordReplay(await (await exportScanRecord(record.id)).text());
+    expect(replay.frames[0].depthInputs[0]?.grids[0].millimeters).toEqual(grid.millimeters);
+  });
+
   it('keeps overlapping session writes isolated', async () => {
     const first = new ScanRecorder('webxr', undefined, vi.fn());
     first.recordEvent('first-only');
@@ -230,7 +245,7 @@ describe('persistent scan recordings', () => {
     await recorder.finish();
     const [record] = await listScanRecords();
     expect(record).toMatchObject({ status: 'error', error: 'lost-frame', frameCount: 1 });
-    expect(status).toHaveBeenCalledWith(expect.stringContaining('lost-frame'));
+    expect(status).toHaveBeenCalledWith(expect.stringContaining('lost-frame'), '저장 오류');
   });
 
   it('preserves interruption status when the queue limit is exceeded', async () => {

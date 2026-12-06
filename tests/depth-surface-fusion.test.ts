@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { expect, it, vi } from 'vitest';
 import { DepthSurfaceFusion, fusionSettings, nativeAreas, type DepthGrid } from '../src/slam/DepthSurfaceFusion.ts';
+import { connectedOutlines } from '../src/slam/ConnectedPlaneOutlines.ts';
 import { ProgressiveSlamMapper } from '../src/slam/ProgressiveSlamMapper.ts';
 import { PlaneIntersectionEdgeExtractor } from '../src/slam/PlaneIntersectionEdgeExtractor.ts';
 import { compareScanRecord } from '../src/slam/ScanRecordComparison.ts';
@@ -27,6 +28,30 @@ function wall(xMin: number, xMax: number): SlamPlaneSnapshot {
   return { id: 'native', category: 'wall', orientation: 'vertical', label: 'wall', locked: true, confidence: 1, areaM2: 4 * (xMax - xMin),
     worldPolygon: [[xMin, -2], [xMax, -2], [xMax, 2], [xMin, 2]].map(([x, y]) => new THREE.Vector3(x, y, -3)) };
 }
+
+it('joins touching observations while retaining a window, a gap and a parallel wall', () => {
+  const frame = wall(0, 1);
+  frame.holes = [[[0.2, -1], [0.8, -1], [0.8, 1], [0.2, 1]].map(([x, y]) => new THREE.Vector3(x, y, -3))];
+  const next = { ...wall(1, 2), id: 'depth-extension' };
+  const other = wall(0, 2);
+  other.worldPolygon.forEach(p => { p.z -= 0.2; });
+  const groups = connectedOutlines([frame, next, wall(2.1, 3), other]);
+  expect(groups).toHaveLength(1);
+  expect(groups[0].members).toHaveLength(2);
+  expect(groups[0].outlines[0].holes).toHaveLength(1);
+  expect(groups[0].outlines[0].areaM2).toBeCloseTo(6.8);
+});
+
+it('discounts the locally coplanar portion of a tilted native wall', () => {
+  const fusion = new DepthSurfaceFusion();
+  for (const x of [0, 0.16, 0.32]) fusion.ingest(wallGrid(x));
+  const original = fusion.patches([], 0).reduce((sum, p) => sum + p.areaM2, 0);
+  const tilted = wall(-2, 2);
+  for (const p of tilted.worldPolygon) p.z += 0.08 * p.x;
+  const remaining = fusion.patches([tilted], 1).reduce((sum, p) => sum + p.areaM2, 0);
+  expect(remaining).toBeGreaterThan(0);
+  expect(remaining).toBeLessThan(original);
+});
 
 it('requires translation, retains the opening and discounts native overlap', () => {
   const fusion = new DepthSurfaceFusion();

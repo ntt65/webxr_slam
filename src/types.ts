@@ -102,6 +102,7 @@ export interface SlamTelemetry {
   webxrSupported: boolean;
   horizontalFov?: number;
   coverage?: { nativeFloor: number; addedFloor: number; nativeWall: number; addedWall: number; addedHorizontal: number };
-  scanDiagnostics?: { featureStatus: string; meshCount: number; retainedPlanes: number; surfacePoints: number; depthTriangles?: number; depthPlanes?: number; depthProcessingMs?: number; maxLayerRmsMeters?: number };
-  supplementalScanEnabled?: boolean;
+  scanDiagnostics?: { featureStatus: string; meshCount: number; retainedPlanes: number; surfacePoints: number; depthTriangles?: number; depthPlanes?: number; depthProcessingMs?: number; depthWorkerMs?: number; depthResultLatencyMs?: number; maxLayerRmsMeters?: number };
+  nextScanOptions?: import('./slam/ScanOptions.ts').ScanOptions;
+  scanMeasurements?: import('./slam/ScanMeasurements.ts').ScanMeasurementSnapshot;
 }
